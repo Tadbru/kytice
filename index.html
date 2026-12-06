@@ -661,27 +661,1209 @@ function* lilyHead(cloud, F) {
    DRUH 2: RŮŽE   (upravuje se jen mezi značkami BEGIN/END)
    ------------------------------------------------------------------- */
 // ===== BEGIN RUZE =====
-// DOČASNĚ: dokud nejsou vymodelované růže, ukazují se lilie
-function* buildRoses(cloud, B) { yield* buildLilies(cloud, B); }
-function* roseHead(cloud, F) { yield* lilyHead(cloud, F); }
+// růže: ~30 plátků ve spirále po zlatém úhlu – vnitřní těsně zavinuté do šišky, vnější rozevřené s okrajem
+// ohrnutým ven; pod květem zelená češule a 5 kališních lístků; stonky s trny a zpeřené listy
+const ROSE_DENSITY = 2400;          // bodů na jednotku plochy plátku (víc = hustší růže)
+const ROSE_DOME_R  = 1.35;          // jak daleko od středu kytice růže sedí
+// barvy: hlavní, stín uvnitř květu, světlý okraj, báze plátku; glow = jas (krémová svítí sama, má ho nejmíň)
+const ROSE_COLORS = [
+  { petal: [0.86, 0.03, 0.08], deep: [0.40, 0.00, 0.04], edge: [1.00, 0.24, 0.22], base: [0.92, 0.30, 0.10], glow: 1.05 }, // červená
+  { petal: [0.60, 0.01, 0.07], deep: [0.30, 0.00, 0.04], edge: [0.86, 0.12, 0.16], base: [0.70, 0.14, 0.06], glow: 0.95 }, // tmavě červená
+  { petal: [1.00, 0.36, 0.56], deep: [0.62, 0.08, 0.26], edge: [1.00, 0.66, 0.80], base: [1.00, 0.72, 0.52], glow: 1.05 }, // růžová
+  { petal: [1.00, 0.62, 0.72], deep: [0.78, 0.30, 0.42], edge: [1.00, 0.86, 0.90], base: [1.00, 0.86, 0.62], glow: 1.00 }, // světle růžová
+  { petal: [1.00, 0.88, 0.66], deep: [0.80, 0.60, 0.34], edge: [1.00, 0.96, 0.88], base: [1.00, 0.90, 0.48], glow: 0.90 }, // krémová
+];
+const ROSE_LEAF = [0.10, 0.40, 0.11], ROSE_LEAF_LIGHT = [0.42, 0.70, 0.18], ROSE_THORN = [0.5, 0.26, 0.1];
+// růže: [azimut ° (0 = vpředu), výška °, velikost, barva (index do ROSE_COLORS)]
+const ROSE_LAYOUT = [
+  [ 26, -14, 0.73, 0], [ 77, -14, 0.70, 2], [129, -14, 0.72, 4], [180, -14, 0.71, 1],
+  [231, -14, 0.73, 3], [283, -14, 0.70, 0], [334, -14, 0.72, 2],
+  [  0,  20, 0.73, 3], [ 60,  20, 0.71, 1], [120,  20, 0.72, 0], [180,  20, 0.70, 2], [240,  20, 0.73, 0], [300,  20, 0.71, 4],
+  [ 30,  52, 0.69, 0], [120,  52, 0.70, 3], [210,  52, 0.69, 4], [300,  52, 0.70, 2],
+  [ 75,  88, 0.68, 0],   // nahoře
+];
+// poupata: [azimut °, výška °, velikost, barva] – vykukují mezi růžemi
+const ROSE_BUDS = [[65, 38, 0.34, 0], [185, 36, 0.32, 2], [305, 40, 0.34, 1], [140, 4, 0.30, 3]];
+
+// profil podél plátku / lístku: úhel od osy květu θ(u) = t0 + t1·u + t2·u² → poloměr a výška
+function roseBend(L, t0, t1, t2, N) {
+  const th = new Float32Array(N + 1), rad = new Float32Array(N + 1), hgt = new Float32Array(N + 1);
+  let x = 0, y = 0;
+  for (let j = 0; j <= N; j++) {
+    const u = j / N; th[j] = t0 + t1 * u + t2 * u * u; rad[j] = x; hgt[j] = y;
+    const um = (j + 0.5) / N, tm = t0 + t1 * um + t2 * um * um;
+    x += Math.sin(tm) * L / N; y += Math.cos(tm) * L / N;
+  }
+  return { N, th, rad, hgt, roll: 0 };
+}
+const ROSE_TMP = [0, 0, 0];
+function roseAt(T, u) {
+  const f = u * T.N; let j = f | 0; if (j >= T.N) j = T.N - 1; if (j < 0) j = 0; const fr = f - j;
+  ROSE_TMP[0] = T.th[j] + (T.th[j + 1] - T.th[j]) * fr;
+  ROSE_TMP[1] = T.rad[j] + (T.rad[j + 1] - T.rad[j]) * fr;
+  ROSE_TMP[2] = T.hgt[j] + (T.hgt[j + 1] - T.hgt[j]) * fr;
+}
+// profil plátku při míře rozkvětu b (1 = rozkvetlá, 0 = poupě): vnitřní plátky se nahoře stáčejí dovnitř,
+// vnější tvoří kulatý pohárek (u báze ven, uprostřed nahoru) a špička se ohýbá ven
+function rosePetalTable(P, b) {
+  const o = P.o0 * b, c = 1 - b;
+  const T = roseBend(P.L, lerp(0.10, 1.15, o) + c * 0.12, lerp(-0.30, -2.0, o) - c * 0.25, lerp(0, 1.85, o), 32);
+  T.roll = P.roll * o;
+  return T;
+}
+const roseW = (u) => 0.42 + 0.58 * Math.sin(Math.min(1, u * 1.3) * 1.5708);          // plátek je u báze užší
+const roseTop = (P, v) => 1 - 0.3 * v * v - P.notch * Math.exp(-v * v / 0.012);     // zaoblený vršek s jemným zářezem
+// bod na plátku: plátek je kus rotační plochy kolem osy květu (proto se přirozeně zavinuje), okraje se ohrnují ven
+function rosePoint(F, P, T, u, v, h, out) {
+  roseAt(T, u);
+  const th = ROSE_TMP[0], R = Math.max(0.01 * F.S, P.rb + ROSE_TMP[1]), H = P.hb + ROSE_TMP[2];
+  const a = P.phi + v * P.hw * roseW(u), ca = Math.cos(a), sa = Math.sin(a);
+  const R1 = F.R1, R2 = F.R2, A = F.A, C = F.C;
+  const rx = R1[0] * ca + R2[0] * sa, ry = R1[1] * ca + R2[1] * sa, rz = R1[2] * ca + R2[2] * sa;
+  const st = Math.sin(th), ct = Math.cos(th);
+  const Dx = -ct * rx + st * A[0], Dy = -ct * ry + st * A[1], Dz = -ct * rz + st * A[2];   // normála vnitřní strany
+  const av = Math.abs(v), d = h - T.roll * smooth(0.4, 1, u) * av * av * (0.5 + 0.5 * u);
+  out.p[0] = C[0] + A[0] * H + rx * R + Dx * d;
+  out.p[1] = C[1] + A[1] * H + ry * R + Dy * d;
+  out.p[2] = C[2] + A[2] * H + rz * R + Dz * d;
+  out.n[0] = Dx; out.n[1] = Dy; out.n[2] = Dz;
+}
+function roseSampleU(cdf, xIn) {
+  const x = clamp(xIn, 0, 0.99999); let lo = 0, hi = cdf.length - 1;
+  while (hi - lo > 1) { const m = (lo + hi) >> 1; if (cdf[m] <= x) lo = m; else hi = m; }
+  return (lo + (x - cdf[lo]) / (cdf[lo + 1] - cdf[lo] || 1)) / (cdf.length - 1);
+}
+function roseColor(F, P, u, out) {
+  const C = F.col;
+  let c = mixc(C.petal, C.deep, clamp((1 - P.f) * 0.5 + (1 - smooth(0, 0.6, u)) * 0.4, 0, 1));   // uvnitř a dole stín
+  c = mixc(c, C.base, (1 - smooth(0, 0.15, u)) * 0.55);
+  c = mixc(c, C.edge, smooth(0.8, 1, u) * lerp(0.25, 0.5, P.f));
+  const k = P.tone * (0.9 + 0.2 * rnd());
+  out[0] = c[0] * k; out[1] = c[1] * k; out[2] = c[2] * k;
+}
+
+// jedna růže (květ bez stonku). F: { C, A, S velikost, b rozkvět, K plátků, col, phi0, id, anchors?, anthers?, q? }
+function* roseSteps(cloud, F) {
+  F.A = norm(F.A); [F.R1, F.R2] = basis(F.A); F.sway = 1;
+  const S = F.S, b = F.b, K = F.K, col = F.col, ga = col.glow, q = QG * (F.q || 1);
+  const petals = [];
+  for (let k = 0; k < K; k++) {
+    const f = K > 1 ? k / (K - 1) : 1;
+    const P = { f, o0: Math.pow(f, 0.75) * (1 + 0.3 * smooth(0.82, 1, f)), phi: F.phi0 + k * 2.39996 + rr(-0.12, 0.12),
+      L: S * lerp(0.62, 1.0, f) * rr(0.94, 1.06), rb: S * lerp(0.015, 0.1, f), hb: S * lerp(0.13, 0, f),
+      hw: lerp(1.35, 0.78, f) * rr(0.9, 1.1), roll: S * rr(0.06, 0.13), notch: rr(0.02, 0.07), tone: rr(0.9, 1.08) };
+    P.To = rosePetalTable(P, b); P.Tc = rosePetalTable(P, b * 0.3);
+    // plocha plátku → kolik bodů dostane a kam (rovnoměrná hustota na plochu)
+    const cdf = new Float32Array(33); let s = 0;
+    for (let j = 0; j < 32; j++) {
+      const u = (j + 0.5) / 32;
+      s += Math.max(0.01 * S, P.rb + 0.5 * (P.To.rad[j] + P.To.rad[j + 1])) * P.hw * roseW(u);
+      cdf[j + 1] = s;
+    }
+    for (let j = 0; j <= 32; j++) cdf[j] /= s || 1;
+    P.cdf = cdf; P.area = s * 2 * P.L / 32;
+    petals.push(P);
+  }
+  const GOLD = 0.6180339887, o = { p: [0, 0, 0], n: [0, 0, 0] }, oc = { p: [0, 0, 0], n: [0, 0, 0] }, c = [0, 0, 0];
+  let cnt = 0;
+  for (const P of petals) {
+    const n = Math.round(ROSE_DENSITY * q * P.area * lerp(1.5, 1, P.f));
+    const vOff = rnd(), jit = 0.35 / Math.sqrt(n + 1);
+    for (let i = 0; i < n; i++) {
+      const v = clamp((((i * GOLD + vOff) % 1) + rr(-jit, jit)) * 2 - 1, -1, 1);
+      const u = roseSampleU(P.cdf, (i + 0.5) / n + rr(-jit, jit)) * roseTop(P, v);
+      const h = (rnd() - 0.5) * 0.012 * P.L;
+      rosePoint(F, P, P.To, u, v, h, o); rosePoint(F, P, P.Tc, u, v, h, oc);
+      roseColor(F, P, u, c);
+      cloud.add(o.p, oc.p, c, 0.37 * ga * lerp(0.75, 1, P.f), SIZE, 1, -1, encNormal(o.n));
+      if ((++cnt & 511) === 511) yield;
+    }
+    // světlejší horní okraj – z něj je vidět spirála plátků
+    const ne = Math.round(n * 0.12) + 6;
+    for (let i = 0; i < ne; i++) {
+      const v = rr(-1, 1), u = roseTop(P, v) * rr(0.975, 1);
+      rosePoint(F, P, P.To, u, v, 0, o); rosePoint(F, P, P.Tc, u, v, 0, oc);
+      cloud.add(o.p, oc.p, mixc(col.edge, col.petal, rr(0, 0.35)), 0.44 * ga, SIZE * 0.85, 1, -1, encNormal(o.n));
+      if ((++cnt & 511) === 511) yield;
+    }
+  }
+  // odkud létá pyl: střed šišky
+  const P0 = petals[0];
+  rosePoint(F, P0, P0.To, 0.85, 0, 0, o);
+  if (F.anthers) for (let k = 0; k < 4; k++) F.anthers.push(madd(o.p, randDir(), 0.04 * S));
+  // kotvy světelných vláken: špičky tří vnějších plátků
+  if (F.anchors) for (let k = K - 3; k < K; k++) {
+    const P = petals[k];
+    rosePoint(F, P, P.To, roseTop(P, 0), 0, 0, o); rosePoint(F, P, P.Tc, roseTop(P, 0), 0, 0, oc);
+    F.anchors.push({ p: o.p.slice(), p0: oc.p.slice(), id: F.id });
+  }
+}
+
+// češule a 5 kališních lístků (u rozkvetlé růže ohnuté dolů, u poupěte přimknuté)
+function* roseCalyx(cloud, F, b) {
+  const S = F.S, A = F.A, q = QG * (F.q || 1), sz = (S / 0.5) * (S / 0.5);
+  const ctr = madd(F.C, A, -0.04 * S), nr = Math.round(160 * q * sz);
+  for (let i = 0; i < nr; i++) {
+    const d = randDir();
+    const nrm = norm(add(add(mul(F.R1, d[0]), mul(F.R2, d[2])), mul(A, d[1])));
+    const p = add(add(madd(ctr, F.R1, d[0] * 0.09 * S), mul(F.R2, d[2] * 0.09 * S)), mul(A, d[1] * 0.1 * S));
+    const lit = 0.45 + 0.55 * Math.max(0, dot(nrm, LIGHT));
+    cloud.add(p, p, mul(mixc(ROSE_LEAF, ROSE_LEAF_LIGHT, 0.5), 0.6 + 0.6 * lit), 0.2, SIZE, 1, -1, encNormal(nrm));
+  }
+  yield;
+  for (let s = 0; s < 5; s++) {
+    const a = F.phi0 + s * 1.2566 + rr(-0.15, 0.15);
+    const r = add(mul(F.R1, Math.cos(a)), mul(F.R2, Math.sin(a))), t = cross(A, r);
+    const L = S * rr(0.4, 0.55), W = S * rr(0.07, 0.09);
+    const mk = (bb) => roseBend(L, lerp(0.3, 1.45, bb), lerp(-0.12, 0.7, bb), lerp(0, 0.25, bb), 16);
+    const To = mk(b), Tc = mk(b * 0.3), base = madd(madd(F.C, r, 0.07 * S), A, -0.02 * S);
+    const at = (T, u, v, out) => {
+      roseAt(T, u);
+      const st = Math.sin(ROSE_TMP[0]), ct = Math.cos(ROSE_TMP[0]);
+      const w = W * Math.pow(1 - u, 0.9) * (0.6 + 0.4 * smooth(0, 0.2, u));
+      const p = add(add(madd(base, r, ROSE_TMP[1]), mul(A, ROSE_TMP[2])), mul(t, v * w));
+      if (out) { out[0] = -ct * r[0] + st * A[0]; out[1] = -ct * r[1] + st * A[1]; out[2] = -ct * r[2] + st * A[2]; }
+      return p;
+    };
+    const n = Math.round(150 * q * sz), nrm = [0, 0, 0];
+    for (let i = 0; i < n; i++) {
+      const u = Math.pow(rnd(), 0.85), v = rr(-1, 1);
+      const p = at(To, u, v, nrm), p0 = at(Tc, u, v);
+      const lit = 0.45 + 0.55 * Math.abs(dot(nrm, LIGHT));
+      const cc = mixc(ROSE_LEAF, ROSE_LEAF_LIGHT, 0.2 + 0.5 * u * rnd());
+      cloud.add(p, p0, mul(cc, 0.6 + 0.6 * lit), 0.22, SIZE * 0.9, 1, -1, encNormal(nrm));   // tlumeně – prosvítají přes květ
+    }
+    yield;
+  }
+}
+
+// zpeřený list: vřeteno, 2 páry lístků a koncový lístek s pilovitým okrajem
+function roseLeaf(cloud, S0, out, Ll, sway0) {
+  const up = [0, 1, 0], side = norm(cross(up, out)), N = 20, elev = rr(0.5, 0.9), bend = rr(0.7, 1.2);
+  const cp = [], ct = []; let p = S0.slice();
+  for (let j = 0; j <= N; j++) {
+    const th = elev + bend * Math.pow(j / N, 1.3);
+    const T = norm(add(mul(up, Math.cos(th)), mul(out, Math.sin(th))));
+    cp.push(p.slice()); ct.push(T); p = madd(p, T, Ll / N);
+  }
+  const at = (u) => { const f = u * N; let j = f | 0; if (j >= N) j = N - 1; const fr = f - j; return [mixc(cp[j], cp[j + 1], fr), norm(mixc(ct[j], ct[j + 1], fr))]; };
+  const nr = Math.round(80 * QG * Ll);
+  for (let i = 0; i < nr; i++) {
+    const u = rnd(), [c] = at(u), q = madd(c, randDir(), 0.004);
+    cloud.add(q, q, mul(ROSE_LEAF_LIGHT, 0.8), 0.38, SIZE * 0.8, sway0 + 0.3 * u, -1, -1);
+  }
+  for (const [u, sd] of [[0.4, 1], [0.4, -1], [0.72, 1], [0.72, -1], [1, 0]]) {
+    const [c, T] = at(u);
+    const Nn = norm(cross(T, side));
+    const dir = sd === 0 ? T : norm(add(mul(T, 0.5), mul(side, sd)));
+    const wdir = norm(cross(Nn, dir));
+    const ll = Ll * (sd === 0 ? 0.4 : 0.33) * rr(0.9, 1.1), wl = ll * rr(0.5, 0.6);
+    const ctr = madd(c, dir, ll * 0.5);
+    const n = Math.round(1100 * QG * ll * wl);
+    const lit = 0.45 + 0.55 * Math.abs(dot(Nn, LIGHT)), sw = sway0 + 0.35 * u;
+    for (let i = 0; i < n; i++) {
+      const s = rr(-1, 1), half = Math.pow(Math.max(0, 1 - s * s), 0.55) * (1 + 0.12 * s), edge = rnd() < 0.15;
+      const t = edge ? (rnd() < 0.5 ? -1 : 1) * (1 + 0.08 * ((s * 8 + 8) % 1)) : rr(-1, 1);   // pilovitý okraj
+      const pos = add(add(madd(ctr, dir, s * ll * 0.5), mul(wdir, t * half * wl * 0.5)), mul(Nn, 0.15 * wl * t * t * half - 0.05 * ll * s * s));
+      let cc = ROSE_LEAF;
+      if (Math.abs(t) < 0.06) cc = mixc(cc, ROSE_LEAF_LIGHT, 0.6);
+      if (edge) cc = mixc(cc, ROSE_LEAF_LIGHT, 0.4);
+      cloud.add(pos, pos, mul(cc, (0.6 + 0.6 * lit) * rr(0.85, 1.15)), edge ? 0.42 : 0.34, SIZE, sw, -1, encNormal(Nn));
+    }
+  }
+}
+function roseThorns(cloud, st, m) {
+  for (let k = 0; k < m; k++) {
+    const s = rr(0.05, 0.75), p = st.at(s), T = norm(sub(st.at(s + 0.01), p));
+    const d = norm(cross(T, randDir())), tip = add(madd(p, d, 0.05), mul(T, -0.02)), sw = st.sw(s);
+    const n = Math.round(30 * QG);
+    for (let i = 0; i < n; i++) {
+      const x = rnd(), q = add(mixc(madd(p, d, 0.012), tip, x), mul(randDir(), 0.011 * (1 - x)));
+      cloud.add(q, q, mixc([0.3, 0.5, 0.12], ROSE_THORN, x), 0.4, SIZE * 0.8, sw, -1, -1);
+    }
+  }
+}
+
+function* buildRoses(cloud, B) {
+  const uppers = [];
+  for (let i = 0; i < ROSE_LAYOUT.length; i++) {
+    const [psi, el, S, ci] = ROSE_LAYOUT[i], { d, p } = onDome(psi, el, ROSE_DOME_R);
+    const F = { C: p, A: norm(add(d, [0, 0.35, 0])), S, b: 1, K: 28 + ((rnd() * 6) | 0), col: ROSE_COLORS[ci],
+                phi0: rr(0, 6.28), id: i, anchors: B.anchors, anthers: [] };
+    yield* roseSteps(cloud, F);
+    yield* roseCalyx(cloud, F, 1);
+    const st = stemTo(cloud, madd(F.C, F.A, -0.12 * S), F.A);
+    roseThorns(cloud, st, 3 + ((rnd() * 3) | 0));
+    uppers.push(st);
+    B.flowers.push({ C: madd(F.C, F.A, 0.35 * S), A: F.A, anthers: F.anthers });
+    yield;
+  }
+  for (let i = 0; i < ROSE_BUDS.length; i++) {
+    const [psi, el, S, ci] = ROSE_BUDS[i], { d, p } = onDome(psi, el, ROSE_DOME_R * 1.25);
+    const F = { C: p, A: norm(add(d, [0, 0.8, 0])), S, b: 0.12, K: 12, col: ROSE_COLORS[ci],
+                phi0: rr(0, 6.28), id: 100 + i, anchors: B.anchors };
+    yield* roseSteps(cloud, F);
+    yield* roseCalyx(cloud, F, 0.15);
+    const st = stemTo(cloud, madd(F.C, F.A, -0.12 * S), F.A);
+    roseThorns(cloud, st, 2);
+    uppers.push(st);
+  }
+  yield;
+  // listy nízko u stonků (uvnitř kytice by se jen překrývaly) + pár u svazku
+  let k = 0;
+  for (const st of uppers) {
+    const s = rr(0.08, 0.35), psi = k++ * 2.39996 + rr(-0.3, 0.3);
+    roseLeaf(cloud, st.at(s), [Math.cos(psi), 0, Math.sin(psi)], rr(0.55, 0.8), st.sw(s));
+    if ((k & 3) === 0) yield;
+  }
+  for (let j = 0; j < 5; j++, k++) {
+    const psi = k * 2.39996, out = [Math.cos(psi), 0, Math.sin(psi)];
+    roseLeaf(cloud, add(BUNDLE, mul(out, 0.05)), out, rr(0.6, 0.85), 0.15);
+  }
+}
+function* roseHead(cloud, F) {
+  const r = rnd();
+  Object.assign(F, { S: rr(0.58, 0.66), b: 1, K: 30 + ((rnd() * 4) | 0), phi0: rr(0, 6.28),
+                     col: ROSE_COLORS[r < 0.35 ? 0 : r < 0.5 ? 1 : r < 0.7 ? 2 : r < 0.85 ? 3 : 4] });
+  yield* roseSteps(cloud, F);
+  yield* roseCalyx(cloud, F, 1);
+}
 // ===== END RUZE =====
 
 /* -------------------------------------------------------------------
    DRUH 3: TULIPÁNY   (upravuje se jen mezi značkami BEGIN/END)
    ------------------------------------------------------------------- */
 // ===== BEGIN TULIPANY =====
-// DOČASNĚ: dokud nejsou vymodelované tulipány, ukazují se lilie
-function* buildTulips(cloud, B) { yield* buildLilies(cloud, B); }
-function* tulipHead(cloud, F) { yield* lilyHead(cloud, F); }
+// tulipán: pohárek ze 6 okvětních lístků (3 vnější + 3 vnitřní, pootočené o 60°); lístek je kus rotační plochy
+// kolem osy květu (jako u růží) a jeho podélný profil je tabulka úhlů mezi zavřeným pupenem a rozkvetlým květem;
+// uvnitř pestík a 6 tmavých tyčinek; dlouhé hladké stonky a široké modrozelené listy
+const TUL_DENSITY      = 7800;      // bodů na jednotku plochy okvětního lístku (víc = hustší tulipány)
+const TUL_LEAF_DENSITY = 7600;      // bodů na jednotku plochy listu
+const TUL_DOME_R       = 1.25;      // jak daleko od středu kytice tulipány sedí
+// barvy: hlavní, báze (jemný přechod), tmavší skvrna uvnitř u báze, okraj; *Mix = síla; glow = jas
+// (aditivní míchání přepaluje: žlutá svítí sama a má glow nejmenší, fialová naopak největší)
+const TUL_COLORS = [
+  { petal: [0.88, 0.03, 0.04], base: [1.00, 0.50, 0.05], blotch: [0.16, 0.03, 0.06], edge: [1.00, 0.24, 0.15], baseMix: 0.5, blotchMix: 0.75, edgeMix: 0.35, glow: 1.00 }, // červená
+  { petal: [1.00, 0.80, 0.06], base: [0.90, 0.86, 0.15], blotch: [0.50, 0.50, 0.06], edge: [1.00, 0.90, 0.40], baseMix: 0.4, blotchMix: 0.4, edgeMix: 0.30, glow: 0.70 }, // žlutá
+  { petal: [1.00, 0.30, 0.02], base: [1.00, 0.60, 0.05], blotch: [0.26, 0.08, 0.03], edge: [1.00, 0.50, 0.12], baseMix: 0.5, blotchMix: 0.7, edgeMix: 0.35, glow: 0.82 },  // oranžová
+  { petal: [0.46, 0.08, 0.80], base: [0.80, 0.64, 1.00], blotch: [0.10, 0.04, 0.26], edge: [0.66, 0.38, 1.00], baseMix: 0.45, blotchMix: 0.75, edgeMix: 0.35, glow: 1.15 }, // fialová
+  { petal: [1.00, 0.27, 0.50], base: [1.00, 0.72, 0.80], blotch: [0.30, 0.06, 0.20], edge: [1.00, 0.60, 0.76], baseMix: 0.45, blotchMix: 0.7, edgeMix: 0.35, glow: 0.85 }, // růžová
+  { petal: [0.90, 0.07, 0.03], base: [1.00, 0.70, 0.06], blotch: [0.24, 0.06, 0.03], edge: [1.00, 0.80, 0.08], baseMix: 0.5, blotchMix: 0.7, edgeMix: 0.95, flame: 1, glow: 0.85 }, // červená se žlutým lemem
+];
+const TUL_LEAF = [0.18, 0.48, 0.40], TUL_LEAF_LIGHT = [0.50, 0.76, 0.68], TUL_BLOOM = [0.62, 0.76, 0.80];   // modrozelené, ojíněné
+const TUL_STEM = [0.16, 0.42, 0.28], TUL_STEM_LIGHT = [0.52, 0.76, 0.56], TUL_BUD_GREEN = [0.30, 0.58, 0.22];
+const TUL_FILAMENT = [0.46, 0.42, 0.30], TUL_ANTHER = [0.20, 0.08, 0.18], TUL_PISTIL = [0.62, 0.74, 0.42], TUL_STIGMA = [0.95, 0.90, 0.62];
+// tulipány: [azimut ° (0 = vpředu), výška °, velikost, barva (index do TUL_COLORS)] – sousední květy mají jinou barvu
+const TUL_LAYOUT = [
+  [  0, -20, 0.98, 0], [ 51, -20, 0.96, 1], [103, -20, 0.98, 3], [154, -20, 0.97, 2], [206, -20, 0.98, 4], [257, -20, 0.96, 1], [309, -20, 0.97, 5],
+  [ 26,  20, 0.97, 2], [ 86,  20, 0.96, 4], [146,  20, 0.97, 0], [206,  20, 0.96, 3], [266,  20, 0.97, 2], [326,  20, 0.96, 3],
+  [ 60,  72, 0.95, 1],   // nahoře
+];
+// poupata: [azimut °, výška °, velikost, barva] – zavřené tulipány na dlouhých stoncích mezi květy
+const TUL_BUDS = [[356, 48, 0.5, 4], [116, 46, 0.48, 0], [176, 50, 0.5, 1], [236, 47, 0.48, 5], [296, 49, 0.5, 0]];
+
+// podélný profil lístku: úhel od osy květu v bodech u (pupen ↔ rozkvetlý květ, b = míra rozkvětu)
+const TUL_U         = [0, 0.12, 0.30, 0.50, 0.70, 0.88, 1.00];
+const TUL_TH_OPEN   = [1.35, 1.00, 0.50, 0.12, -0.06, 0.02, 0.30];    // kulaté dno, rovné boky, špička lehce ven
+const TUL_TH_CLOSED = [1.25, 0.85, 0.28, -0.05, -0.30, -0.55, -0.72]; // pupen: špičky se sbíhají nad středem
+function tulTheta(P, b, u) {
+  let k = 0; while (k < 5 && u > TUL_U[k + 1]) k++;
+  const f = (u - TUL_U[k]) / (TUL_U[k + 1] - TUL_U[k]);
+  const th = lerp(lerp(TUL_TH_CLOSED[k], TUL_TH_CLOSED[k + 1], f), lerp(TUL_TH_OPEN[k], TUL_TH_OPEN[k + 1], f), b);
+  return th + P.dth * u + P.flare * clamp(b, 0, 1.2) * smooth(0.72, 1, u);
+}
+function tulTable(P, b) {
+  const N = 40, th = new Float32Array(N + 1), rad = new Float32Array(N + 1), hgt = new Float32Array(N + 1);
+  let x = 0, y = 0;
+  for (let j = 0; j <= N; j++) {
+    th[j] = tulTheta(P, b, j / N); rad[j] = x; hgt[j] = y;
+    const tm = tulTheta(P, b, Math.min(1, (j + 0.5) / N));
+    x += Math.sin(tm) * P.L / N; y += Math.cos(tm) * P.L / N;
+  }
+  return { N, th, rad, hgt };
+}
+const TUL_TMP = [0, 0, 0];
+function tulAt(T, u) {
+  const f = u * T.N; let j = f | 0; if (j >= T.N) j = T.N - 1; if (j < 0) j = 0; const fr = f - j;
+  TUL_TMP[0] = T.th[j] + (T.th[j + 1] - T.th[j]) * fr;
+  TUL_TMP[1] = T.rad[j] + (T.rad[j + 1] - T.rad[j]) * fr;
+  TUL_TMP[2] = T.hgt[j] + (T.hgt[j + 1] - T.hgt[j]) * fr;
+}
+// úhlová šířka lístku podél u: užší báze, široký ovál, nahoře zaoblený s lehkou špičkou
+const tulW = (u) => (0.62 + 0.38 * smooth(0, 0.45, u)) * Math.pow(Math.max(0, 1 - Math.pow(Math.max(0, (u - 0.5) * 2), 2.2)), 0.62);
+// bod na lístku (u podél, v přes šířku −1..1, h posun dovnitř pohárku) + normála
+function tulPoint(F, P, T, u, v, h, out) {
+  tulAt(T, u);
+  const th = TUL_TMP[0], H = P.hb + TUL_TMP[2], ang = v * P.hw * tulW(u);
+  const R = (P.rb + TUL_TMP[1]) * P.rs * (1 + P.flat * ang * ang);   // lístek je plošší než kruh pohárku
+  const a = P.phi + ang, ca = Math.cos(a), sa = Math.sin(a);
+  const R1 = F.R1, R2 = F.R2, A = F.A, C = F.C;
+  const rx = R1[0] * ca + R2[0] * sa, ry = R1[1] * ca + R2[1] * sa, rz = R1[2] * ca + R2[2] * sa;
+  const st = Math.sin(th), ct = Math.cos(th);
+  const Dx = -ct * rx + st * A[0], Dy = -ct * ry + st * A[1], Dz = -ct * rz + st * A[2];
+  const av = Math.abs(v), d = h - P.roll * smooth(0.5, 1, u) * av * av;   // okraje u špičky lehce ven
+  out.p[0] = C[0] + A[0] * H + rx * R + Dx * d;
+  out.p[1] = C[1] + A[1] * H + ry * R + Dy * d;
+  out.p[2] = C[2] + A[2] * H + rz * R + Dz * d;
+  out.n[0] = -Dx; out.n[1] = -Dy; out.n[2] = -Dz;   // normála vnější strany
+}
+// vnější lístky mají normálu ven (tulipán vidíme hlavně zvenku), vnitřní dovnitř (při pohledu do pohárku září v plné barvě)
+const TUL_NB = [0, 0, 0];
+function tulNorm(P, n) {
+  if (P.outer) return encNormal(n);
+  TUL_NB[0] = -n[0]; TUL_NB[1] = -n[1]; TUL_NB[2] = -n[2]; return encNormal(TUL_NB);
+}
+function tulSampleU(cdf, xIn) {
+  const x = clamp(xIn, 0, 0.99999); let lo = 0, hi = cdf.length - 1;
+  while (hi - lo > 1) { const m = (lo + hi) >> 1; if (cdf[m] <= x) lo = m; else hi = m; }
+  return (lo + (x - cdf[lo]) / (cdf[lo + 1] - cdf[lo] || 1)) / (cdf.length - 1);
+}
+function tulColor(F, P, u, v, out) {
+  const C = F.col, av = Math.abs(v);
+  let c = mixc(C.petal, C.base, (1 - smooth(0.06, 0.42, u)) * C.baseMix);
+  const ew = C.flame ? smooth(0.3, 0.95, av + 0.1 * Math.sin(u * 38 + P.phi * 3)) * smooth(0.15, 0.6, u)   // plaménky
+                     : smooth(0.6, 1, av) * smooth(0.2, 0.7, u);
+  c = mixc(c, C.edge, clamp(ew * C.edgeMix + smooth(0.85, 1, u) * 0.3 * C.edgeMix, 0, 1));
+  c = mixc(c, C.blotch, (1 - smooth(0.02, 0.12, u)) * C.blotchMix);
+  if (F.green) c = mixc(c, TUL_BUD_GREEN, (1 - smooth(0.25, 0.9, u)) * F.green);
+  const k = P.tone * (0.9 + 0.2 * rnd());
+  out[0] = c[0] * k; out[1] = c[1] * k; out[2] = c[2] * k;
+}
+
+// jeden tulipán (květ bez stonku). F: { C, A, S délka lístku, b rozkvět, b0 rozkvět na začátku, col, phi0, id, anchors?, anthers?, q?, bud?, green? }
+function* tulSteps(cloud, F) {
+  F.A = norm(F.A); [F.R1, F.R2] = basis(F.A); F.sway = 1;
+  const S = F.S, col = F.col, ga = col.glow, q = QG * (F.q || 1);
+  const petals = [];
+  for (let k = 0; k < 6; k++) {
+    const outer = (k & 1) === 0;
+    const P = { outer, phi: F.phi0 + k * 1.0472 + rr(-0.07, 0.07),
+      L: S * (outer ? 1 : 0.95) * rr(0.96, 1.04), rb: S * (outer ? 0.05 : 0.035), hb: outer ? 0 : 0.012 * S,
+      rs: outer ? 1 : 0.9, hw: (outer ? 1.1 : 1.0) * rr(0.94, 1.06), dth: rr(-0.04, 0.04),
+      flare: outer ? rr(0.05, 0.25) : rr(0, 0.15), flat: 0.1, roll: S * rr(0.02, 0.05), tone: rr(0.92, 1.06) };
+    P.To = tulTable(P, F.b); P.Tc = tulTable(P, F.b0);
+    const cdf = new Float32Array(41); let s = 0;       // plocha lístku → kolik bodů a kam (rovnoměrně na plochu)
+    for (let j = 0; j < 40; j++) {
+      const R = (P.rb + 0.5 * (P.To.rad[j] + P.To.rad[j + 1])) * P.rs;
+      s += R * 2 * P.hw * tulW((j + 0.5) / 40) * P.L / 40; cdf[j + 1] = s;
+    }
+    for (let j = 0; j <= 40; j++) cdf[j] /= s || 1;
+    P.cdf = cdf; P.area = s;
+    petals.push(P);
+  }
+  const GOLD = 0.6180339887, o = { p: [0, 0, 0], n: [0, 0, 0] }, oc = { p: [0, 0, 0], n: [0, 0, 0] }, c = [0, 0, 0];
+  let cnt = 0;
+  for (const P of petals) {
+    const n = Math.round(TUL_DENSITY * q * P.area * (P.outer ? 1 : 0.8));   // vnitřní jsou schované, stačí jich míň
+    const vOff = rnd(), jit = 0.35 / Math.sqrt(n + 1);
+    for (let i = 0; i < n; i++) {
+      let v = clamp((((i * GOLD + vOff) % 1) + rr(-jit, jit)) * 2 - 1, -1, 1);
+      if (rnd() < 0.14) v = clamp(Math.round(v * 3.5) / 3.5 + rr(-0.012, 0.012), -1, 1);   // jemné podélné žilky
+      const u = tulSampleU(P.cdf, (i + 0.5) / n + rr(-jit, jit)), h = (rnd() - 0.5) * 0.01 * P.L;
+      tulPoint(F, P, P.To, u, v, h, o); tulPoint(F, P, P.Tc, u, v, h, oc);
+      tulColor(F, P, u, v, c);
+      cloud.add(o.p, oc.p, c, 0.4 * ga, SIZE, 1, -1, tulNorm(P, o.n));
+      if ((++cnt & 511) === 511) yield;
+    }
+    // světlejší lem – z něj je vidět obrys každého lístku
+    const ne = Math.round(n * 0.1) + 6;
+    for (let i = 0; i < ne; i++) {
+      const u = rr(0.06, 1), v = (rnd() < 0.5 ? -1 : 1) * rr(0.965, 1);
+      tulPoint(F, P, P.To, u, v, 0, o); tulPoint(F, P, P.Tc, u, v, 0, oc);
+      cloud.add(o.p, oc.p, mul(mixc(col.edge, col.petal, rr(0, 0.4)), P.tone), 0.44 * ga, SIZE * 0.85, 1, -1, tulNorm(P, o.n));
+      if ((++cnt & 511) === 511) yield;
+    }
+  }
+  if (!F.bud) { tulStamens(cloud, F); yield; }
+  // kotvy světelných vláken: špičky vnějších lístků (u poupěte jen špička)
+  if (F.anchors) for (const k of F.bud ? [0] : [0, 2, 4]) {
+    const P = petals[k];
+    tulPoint(F, P, P.To, 0.99, 0, 0, o); tulPoint(F, P, P.Tc, 0.99, 0, 0, oc);
+    F.anchors.push({ p: o.p.slice(), p0: oc.p.slice(), id: F.id });
+  }
+}
+// pestík s trojlaločnou bliznou a 6 tmavých tyčinek (odsud létá pyl)
+function tulStamens(cloud, F) {
+  const S = F.S, A = F.A, C = F.C, R1 = F.R1, R2 = F.R2, q = QG * (F.q || 1) * (S / 0.8) * (S / 0.8);
+  const rdir = (a) => add(mul(R1, Math.cos(a)), mul(R2, Math.sin(a)));
+  const np = Math.round(300 * q);
+  for (let j = 0; j < np; j++) {
+    const s = rnd(), a = rr(0, 6.2832), rad = S * (0.042 - 0.014 * s) * (1 + 0.14 * Math.cos(3 * (a - F.phi0)));
+    const p = add(madd(C, A, S * (0.03 + 0.25 * s)), mul(rdir(a), rad));
+    cloud.add(p, p, mul(mixc(TUL_BUD_GREEN, TUL_PISTIL, 0.4 + 0.6 * s), rr(0.85, 1.1)), 0.5, SIZE * 0.85, 1, -1, -1);
+  }
+  for (let k = 0; k < 3; k++) {
+    const r = rdir(F.phi0 + k * 2.0944), ctr = add(madd(C, A, S * 0.29), mul(r, S * 0.028)), t = cross(A, r);
+    for (let j = 0; j < Math.round(70 * q); j++) {
+      const d = randDir(), p = add(add(madd(ctr, r, d[0] * S * 0.03), mul(t, d[1] * S * 0.02)), mul(A, d[2] * S * 0.018));
+      cloud.add(p, p, mul(TUL_STIGMA, rr(0.8, 1.1)), 0.5, SIZE * 0.8, 1, -1, -1);
+    }
+  }
+  for (let i = 0; i < 6; i++) {
+    const a = F.phi0 + i * 1.0472 + rr(-0.1, 0.1), r = rdir(a), t = cross(A, r);
+    const B0 = add(madd(C, A, S * 0.03), mul(r, S * 0.055));
+    const T1 = add(madd(C, A, S * 0.19), mul(r, S * 0.1)), T1c = add(madd(C, A, S * 0.19), mul(r, S * 0.075));
+    const nf = Math.round(60 * q);
+    for (let j = 0; j < nf; j++) {
+      const s = rnd(), jt = mul(randDir(), S * 0.008 * (1 - 0.5 * s));
+      cloud.add(add(mixc(B0, T1, s), jt), add(mixc(B0, T1c, s), jt), mul(TUL_FILAMENT, rr(0.8, 1.2)), 0.5, SIZE * 0.8, 1, -1, -1);
+    }
+    // prašník: podlouhlý, skoro svislý, tmavě fialový, poprášený zlatým pylem
+    const ax = norm(add(A, mul(r, 0.15))), AT = madd(T1, ax, S * 0.07), ATc = madd(T1c, ax, S * 0.07);
+    if (F.anthers) F.anthers.push(AT);
+    const na = Math.round(150 * q);
+    for (let j = 0; j < na; j++) {
+      const d = randDir(), off = add(mul(ax, d[1] * S * 0.072), add(mul(r, d[0] * S * 0.017), mul(t, d[2] * S * 0.02)));
+      cloud.add(add(AT, off), add(ATc, off), mul(TUL_ANTHER, rr(0.7, 1.3)), 0.6, SIZE * 0.85, 1, -1, -1);
+    }
+    for (let j = 0; j < Math.round(16 * q) + 4; j++) {
+      const off = add(mul(ax, rr(-1, 1) * S * 0.07), mul(randDir(), S * rr(0.015, 0.035)));
+      cloud.add(add(AT, off), add(ATc, off), [1, 0.78, 0.3], 0.32, SIZE * 0.6, 1, -1, -1);
+    }
+  }
+}
+// ztluštělý konec stonku pod květem
+function tulBase(cloud, F) {
+  const S = F.S, n = Math.round(130 * QG * (F.q || 1) * S / 0.8), ctr = madd(F.C, F.A, -0.035 * S);
+  for (let i = 0; i < n; i++) {
+    const d = randDir();
+    const nrm = norm(add(add(mul(F.R1, d[0]), mul(F.R2, d[2])), mul(F.A, d[1])));
+    const p = add(add(madd(ctr, F.R1, d[0] * 0.055 * S), mul(F.R2, d[2] * 0.055 * S)), mul(F.A, d[1] * 0.06 * S));
+    const lit = 0.45 + 0.55 * Math.max(0, dot(nrm, LIGHT));
+    cloud.add(p, p, mul(mixc(TUL_STEM, TUL_STEM_LIGHT, 0.4), 0.6 + 0.6 * lit), 0.3, SIZE, 1, -1, encNormal(nrm));
+  }
+}
+// hladký stonek (bez trnů a bez „vyšívaných“ linek, které má lilie)
+function tulStem(cloud, P0, P1, P2, P3, r0, r1, sw0, sw1, dens) {
+  let len = 0, prev = P0;
+  for (let i = 1; i <= 20; i++) { const q = bez(P0, P1, P2, P3, i / 20); len += vdist(prev, q); prev = q; }
+  const n = Math.round(len * STEM_POINTS * QG * (dens || 1)), lph = rr(0, 6.28);
+  for (let i = 0; i < n; i++) {
+    const s = rnd(), T = norm(bezD(P0, P1, P2, P3, s)), [e1, e2] = basis(T);
+    const al = rnd() < 0.25 ? Math.floor(rnd() * 6) / 6 * 6.2832 + lph + gauss() * 0.05 : rnd() * 6.2832;
+    const nr = add(mul(e1, Math.cos(al)), mul(e2, Math.sin(al)));
+    const p = madd(bez(P0, P1, P2, P3, s), nr, lerp(r0, r1, s) * rr(0.95, 1.04));
+    const lit = 0.4 + 0.6 * Math.max(0, dot(nr, LIGHT));
+    const cc = mul(mixc(TUL_STEM, TUL_STEM_LIGHT, lit * 0.6), 0.6 + 0.6 * lit);
+    cloud.add(p, p, cc, 0.36, SIZE, lerp(sw0, sw1, Math.pow(s, 1.5)), -1, encNormal(nr));
+  }
+  return { at: (s) => bez(P0, P1, P2, P3, s), sw: (s) => lerp(sw0, sw1, Math.pow(s, 1.5)) };
+}
+// stonek ze svazku ke květu: dlouhý a skoro rovný, nahoře plynule navazuje na osu květu
+function tulStemTo(cloud, top, dir, r0, r1) {
+  const G = BUNDLE, ox = rr(-0.12, 0.12), oz = rr(-0.12, 0.12);
+  const bottom = [G[0] + ox, BOTTOM, G[2] + oz], mid = [G[0] + ox * 0.3, G[1], G[2] + oz * 0.3];
+  tulStem(cloud, bottom, add(bottom, [0, 0.4, 0]), sub(mid, [0, 0.4, 0]), mid, 0.032, 0.03, 0, 0.12, 0.7);
+  const dv = sub(top, mid);
+  return tulStem(cloud, mid, add(mid, [dv[0] * 0.2, Math.max(0.5, dv[1] * 0.35), dv[2] * 0.2]), madd(top, dir, -0.7), top, r0 || 0.03, r1 || 0.024, 0.12, 1);
+}
+// široký kopinatý list: žlábek podél středu, zvlněný okraj, rovnoběžná žilnatina, oblouk ven a špička dolů
+function tulLeaf(cloud, S0, out, Ll, Wl, elev, bend, sway0) {
+  const up = [0, 1, 0], side = norm(cross(up, out)), N = 32, cp = [], ct = [];
+  let p = S0.slice();
+  for (let j = 0; j <= N; j++) {
+    const th = elev + bend * Math.pow(j / N, 1.6), T = norm(add(mul(up, Math.cos(th)), mul(out, Math.sin(th))));
+    cp.push(p.slice()); ct.push(T); p = madd(p, T, Ll / N);
+  }
+  const shape = (u) => Math.pow(Math.max(0, Math.sin(Math.PI * (0.07 + 0.93 * Math.pow(u, 0.62)))), 0.72);
+  const roll = rr(-0.9, 0.9), twist = rr(-0.8, 0.8), wph = rr(0, 6.28), wk = rr(14, 22);
+  const n = Math.round(TUL_LEAF_DENSITY * QG * Ll * Wl * 1.3);
+  for (let i = 0; i < n; i++) {
+    let u; do { u = rnd(); } while (rnd() > shape(u));
+    let v; const edge = rnd() < 0.09;
+    if (edge) v = (rnd() < 0.5 ? -1 : 1) * rr(0.96, 1);
+    else if (rnd() < 0.3) v = Math.round(rr(-1, 1) * 5) / 5 + rr(-0.02, 0.02);
+    else v = rr(-1, 1);
+    v = clamp(v, -1, 1);
+    const f = u * N; let j = f | 0; if (j >= N) j = N - 1; const fr = f - j;
+    const c = mixc(cp[j], cp[j + 1], fr), T = norm(mixc(ct[j], ct[j + 1], fr));
+    const Nn = norm(cross(T, side)), tw = roll + twist * u;
+    const W2 = add(mul(side, Math.cos(tw)), mul(Nn, Math.sin(tw))), N2 = add(mul(Nn, Math.cos(tw)), mul(side, -Math.sin(tw)));
+    const av = Math.abs(v), w = Wl * shape(u);
+    const h = w * (0.42 * Math.pow(av, 1.4) + 0.07 * Math.sin(u * wk + wph + v) * av * av * av);
+    const pos = add(madd(c, W2, v * w), mul(N2, h));
+    let cc = mixc(TUL_LEAF, TUL_LEAF_LIGHT, smooth(0.5, 1, u) * 0.3);
+    if (av < 0.05) cc = mixc(cc, TUL_LEAF_LIGHT, 0.5);
+    if (edge) cc = mixc(cc, TUL_LEAF_LIGHT, 0.4);
+    if (rnd() < 0.2) cc = mixc(cc, TUL_BLOOM, 0.45);      // namodralý ojíněný povlak
+    const lit = 0.45 + 0.55 * Math.abs(dot(N2, LIGHT));
+    cloud.add(pos, pos, mul(cc, (0.6 + 0.6 * lit) * rr(0.85, 1.15)), edge ? 0.44 : 0.38, SIZE, sway0 + 0.35 * u, -1, encNormal(N2));
+  }
+}
+
+function* buildTulips(cloud, B) {
+  const uppers = [];
+  for (let i = 0; i < TUL_LAYOUT.length; i++) {
+    const [psi, el, S, ci] = TUL_LAYOUT[i], { d, p } = onDome(psi + rr(-4, 4), el + rr(-3, 3), TUL_DOME_R);
+    const F = { C: p, A: norm(add(d, [rr(-0.08, 0.08), 0.75, rr(-0.08, 0.08)])), S: S * rr(0.96, 1.04), b: rr(0.9, 1.1), b0: 0.05,
+                col: TUL_COLORS[ci], phi0: rr(0, 6.28), id: i, anchors: B.anchors, anthers: [] };
+    yield* tulSteps(cloud, F);
+    tulBase(cloud, F);
+    yield;
+    uppers.push(tulStemTo(cloud, madd(F.C, F.A, -0.06 * F.S), F.A));
+    B.flowers.push({ C: madd(F.C, F.A, 0.4 * F.S), A: F.A, anthers: F.anthers });
+    yield;
+  }
+  for (let i = 0; i < TUL_BUDS.length; i++) {
+    const [psi, el, S, ci] = TUL_BUDS[i], { d, p } = onDome(psi, el, TUL_DOME_R * 1.12);
+    const F = { C: p, A: norm(add(d, [0, 0.9, 0])), S, b: 0.06, b0: 0, col: TUL_COLORS[ci], green: 0.55, bud: true,
+                phi0: rr(0, 6.28), id: 100 + i, anchors: B.anchors };
+    yield* tulSteps(cloud, F);
+    tulBase(cloud, F);
+    uppers.push(tulStemTo(cloud, madd(F.C, F.A, -0.06 * S), F.A, 0.026, 0.02));
+    yield;
+  }
+  // listy: jeden u každého stonku, míří ven pod svůj květ + pár velkých u svazku
+  let k = 0;
+  for (const st of uppers) {
+    const hi = (k & 1) === 0, s = hi ? rr(0.45, 0.65) : rr(0.08, 0.3), top = st.at(1), az = Math.atan2(top[0], top[2]) + (rnd() < 0.5 ? -1 : 1) * rr(0.35, 0.8);
+    if (hi) tulLeaf(cloud, st.at(s), [Math.sin(az), 0, Math.cos(az)], rr(0.95, 1.25), rr(0.13, 0.17), rr(0.35, 0.65), rr(0.7, 1.1), st.sw(s));
+    else tulLeaf(cloud, st.at(s), [Math.sin(az), 0, Math.cos(az)], rr(1.1, 1.45), rr(0.15, 0.2), rr(0.15, 0.4), rr(0.9, 1.4), st.sw(s));
+    k++; yield;
+  }
+  for (let j = 0; j < 5; j++) {
+    const psi = j * 1.2566 + rr(-0.3, 0.3), out = [Math.sin(psi), 0, Math.cos(psi)];
+    tulLeaf(cloud, add(BUNDLE, mul(out, 0.05)), out, rr(1.0, 1.3), rr(0.12, 0.16), rr(0.35, 0.6), rr(1.2, 1.7), 0.15);
+    yield;
+  }
+}
+function* tulipHead(cloud, F) {
+  Object.assign(F, { S: rr(0.8, 0.9), b: rr(0.95, 1.08), b0: 0.04, phi0: rr(0, 6.28), col: TUL_COLORS[(rnd() * TUL_COLORS.length) | 0] });
+  yield* tulSteps(cloud, F);
+  tulBase(cloud, F);
+}
 // ===== END TULIPANY =====
 
 /* -------------------------------------------------------------------
    DRUH 4: LUČNÍ KVÍTÍ – kopretiny, vlčí máky, chrpy, zvonky   (upravuje se jen mezi značkami BEGIN/END)
    ------------------------------------------------------------------- */
 // ===== BEGIN LUCNI =====
-// DOČASNĚ: dokud není vymodelované luční kvítí, ukazují se lilie
-function* buildMeadow(cloud, B) { yield* buildLilies(cloud, B); }
-function* meadowHead(cloud, F) { yield* lilyHead(cloud, F); }
+// luční kytice: kopretiny, vlčí máky, chrpy a zvonky dokola po kopuli, mezi nimi poupata, klasy a tráva.
+// Květy jsou menší než růže, a proto je jich víc; stonky jsou tenké, listy úzké.
+const MDW_DENS   = 22000;          // bodů na jednotku plochy květu (víc = hustší, jas se dorovná alfou)
+const MDW_AK     = 30000 / MDW_DENS; // vyrovnání jasu: méně bodů → každý svítí víc
+const MDW_STEM   = 260;            // bodů na 1 jednotku délky tenkého stonku
+const MDW_DOME_R = 1.32;           // jak daleko od středu kytice květy sedí
+const MDW_COUNTS = [12, 9, 12];    // kolik kopretin, vlčích máků a chrp (zvonky, poupata a klasy zvlášť)
+// barvy: aditivní míchání přepaluje → bílá je krémová a tlumená (rayGlow), modrá a fialová svítí víc (glow > 1)
+const MDW = {
+  ray: [1.00, 0.96, 0.88], rayBase: [0.78, 0.86, 0.46], rayGlow: 0.76, rayDens: 1.3,                         // kopretina
+  disc: [1.00, 0.70, 0.06], discIn: [0.74, 0.78, 0.12], discDot: [1.00, 0.42, 0.02],
+  poppy: [0.95, 0.05, 0.03], poppyEdge: [1.00, 0.22, 0.10], poppyDeep: [0.58, 0.01, 0.03], blotch: [0.10, 0.01, 0.04],
+  capsule: [0.36, 0.52, 0.36], stigma: [0.30, 0.06, 0.28], stamen: [0.13, 0.07, 0.20], pollen: [0.40, 0.36, 0.52],
+  corn: [0.14, 0.34, 1.00], cornTip: [0.42, 0.64, 1.00], cornDeep: [0.10, 0.14, 0.72], cornMid: [0.50, 0.12, 0.68],
+  cornAnther: [0.32, 0.06, 0.50], cornGlow: 1.5,
+  bell: [0.32, 0.24, 1.00], bellDeep: [0.18, 0.10, 0.70], bellTip: [0.50, 0.46, 1.00], bellGlow: 1.0,
+  bract: [0.38, 0.52, 0.32], bractEdge: [0.20, 0.12, 0.06], fringe: [0.75, 0.72, 0.60],
+  green: [0.14, 0.44, 0.13], greenLight: [0.46, 0.74, 0.22],
+  grass: [0.18, 0.48, 0.13], grassLight: [0.55, 0.78, 0.25], ear: [0.80, 0.74, 0.36], awn: [0.88, 0.84, 0.58],
+};
+
+const MDW_T = [0, 0, 0];
+// profil podél plátku: úhel od osy květu θ(u) = t0 + t1·u + t2·u² → vzdálenost od osy a výška
+function mdwBend(L, t0, t1, t2, N) {
+  const th = new Float32Array(N + 1), rad = new Float32Array(N + 1), hgt = new Float32Array(N + 1);
+  let x = 0, y = 0;
+  for (let j = 0; j <= N; j++) {
+    const u = j / N; th[j] = t0 + t1 * u + t2 * u * u; rad[j] = x; hgt[j] = y;
+    const um = (j + 0.5) / N, tm = t0 + t1 * um + t2 * um * um;
+    x += Math.sin(tm) * L / N; y += Math.cos(tm) * L / N;
+  }
+  return { N, th, rad, hgt };
+}
+function mdwAt(T, u) {
+  const f = clamp(u, 0, 1) * T.N; let j = f | 0; if (j >= T.N) j = T.N - 1; const fr = f - j;
+  MDW_T[0] = T.th[j] + (T.th[j + 1] - T.th[j]) * fr;
+  MDW_T[1] = T.rad[j] + (T.rad[j + 1] - T.rad[j]) * fr;
+  MDW_T[2] = T.hgt[j] + (T.hgt[j + 1] - T.hgt[j]) * fr;
+}
+// distribuční funkce podle šířky → body rozložené rovnoměrně na plochu
+function mdwCdf(fn, N) {
+  const c = new Float32Array(N + 1); let s = 0;
+  for (let j = 0; j < N; j++) { s += Math.max(1e-6, fn((j + 0.5) / N, j)); c[j + 1] = s; }
+  for (let j = 0; j <= N; j++) c[j] /= s;
+  return c;
+}
+function mdwSample(c, xIn) {
+  const x = clamp(xIn, 0, 0.99999), N = c.length - 1; let lo = 0, hi = N;
+  while (hi - lo > 1) { const m = (lo + hi) >> 1; if (c[m] <= x) lo = m; else hi = m; }
+  return (lo + (x - c[lo]) / (c[lo + 1] - c[lo] || 1)) / N;
+}
+function mdwFrame(F) { F.A = norm(F.A); [F.R1, F.R2] = basis(F.A); F.sway = 1; }
+function mdwRadial(F, a) { const c = Math.cos(a), s = Math.sin(a); return [F.R1[0] * c + F.R2[0] * s, F.R1[1] * c + F.R2[1] * s, F.R1[2] * c + F.R2[2] * s]; }
+const mdwLit = (n) => 0.84 + 0.36 * Math.max(0, dot(n, LIGHT));   // zelené části: strana ke světlu je světlejší
+function mdwLine(cloud, a, b, n, c, alpha, size, sw) {
+  for (let m = 0; m < n; m++) { const p = mixc(a, b, (m + rnd()) / n); cloud.add(p, p, c, alpha, size, sw, -1, -1); }
+}
+
+/* ---- KOPRETINA: 18–25 bílých paprsků kolem vypouklého žlutého terče ---- */
+const mdwRayW   = (u) => (0.42 + 0.58 * smooth(0, 0.3, u)) * (1 - 0.14 * smooth(0.5, 1, u));
+const mdwRayTop = (v) => { const a = Math.abs(v) - 0.36; return 1 - 0.14 * v * v * v * v - 0.06 * Math.exp(-a * a / 0.005); };   // 3 zoubky na špičce
+const MDW_RAY_CDF = mdwCdf(mdwRayW, 32);
+// F: { C, A, S délka paprsku, phi0, id, anchors?, anthers?, q? }
+function* mdwDaisy(cloud, F) {
+  mdwFrame(F);
+  const S = F.S, q = QG * (F.q || 1), C = F.C, A = F.A, ga = MDW.rayGlow, GOLD = 0.6180339887;
+  const rd = S * 0.3, hd = rd * 0.42, nR = 18 + ((rnd() * 8) | 0);
+  const p = [0, 0, 0], p0 = [0, 0, 0], nn = [0, 0, 0], col = [0, 0, 0];
+  let cnt = 0;
+  for (let k = 0; k < nR; k++) {
+    const r = mdwRadial(F, F.phi0 + (k + rr(-0.22, 0.22)) * 6.283185 / nR), t = cross(A, r);
+    const lay = k & 1, L = S * rr(0.86, 1.08), W = S * rr(0.1, 0.125), tw = rr(-0.45, 0.45);
+    const To = mdwBend(L, rr(1.16, 1.34) - 0.1 * lay, rr(0.05, 0.3), rr(0, 0.45), 16);
+    const Tc = mdwBend(L, rr(0.28, 0.42), 0.2, 0, 16);
+    const bh = hd * (0.1 + 0.12 * lay);
+    const bx = C[0] + r[0] * rd * 0.88 + A[0] * bh, by = C[1] + r[1] * rd * 0.88 + A[1] * bh, bz = C[2] + r[2] * rd * 0.88 + A[2] * bh;
+    const pt = (T, u, v, h, out, nrm) => {
+      mdwAt(T, u);
+      const st = Math.sin(MDW_T[0]), ct = Math.cos(MDW_T[0]), R = MDW_T[1], H = MDW_T[2];
+      const Dx = -ct * r[0] + st * A[0], Dy = -ct * r[1] + st * A[1], Dz = -ct * r[2] + st * A[2];
+      const g = tw * u, cg = Math.cos(g), sg = Math.sin(g);
+      const Wx = cg * t[0] + sg * Dx, Wy = cg * t[1] + sg * Dy, Wz = cg * t[2] + sg * Dz;
+      const Nx = cg * Dx - sg * t[0], Ny = cg * Dy - sg * t[1], Nz = cg * Dz - sg * t[2];
+      const w = W * mdwRayW(u), off = v * w, hh = w * 0.24 * v * v + h;
+      out[0] = bx + r[0] * R + A[0] * H + Wx * off + Nx * hh;
+      out[1] = by + r[1] * R + A[1] * H + Wy * off + Ny * hh;
+      out[2] = bz + r[2] * R + A[2] * H + Wz * off + Nz * hh;
+      if (nrm) { nrm[0] = Nx; nrm[1] = Ny; nrm[2] = Nz; }
+    };
+    const n = Math.round(MDW_DENS * MDW.rayDens * q * L * W * 1.7), vOff = rnd(), jit = 0.35 / Math.sqrt(n + 1);
+    for (let i = 0; i < n; i++) {
+      const v = clamp((((i * GOLD + vOff) % 1) + rr(-jit, jit)) * 2 - 1, -1, 1);
+      const u = mdwSample(MDW_RAY_CDF, (i + 0.5) / n + rr(-jit, jit)) * mdwRayTop(v);
+      const h = (rnd() - 0.5) * 0.008 * S;
+      pt(To, u, v, h, p, nn); pt(Tc, u, v, h, p0, null);
+      const m = smooth(0, 0.2, u), kk = (0.9 + 0.1 * Math.cos(v * 9.4)) * rr(0.9, 1.06);   // jemné podélné žilky
+      col[0] = lerp(MDW.rayBase[0], MDW.ray[0], m) * kk; col[1] = lerp(MDW.rayBase[1], MDW.ray[1], m) * kk; col[2] = lerp(MDW.rayBase[2], MDW.ray[2], m) * kk;
+      cloud.add(p, p0, col, 0.37 * ga * MDW_AK / MDW.rayDens, SIZE, 1, -1, encNormal(nn));
+      if ((++cnt & 511) === 511) yield;
+    }
+    // obrys paprsku – aby se bílé paprsky neslily do jedné šmouhy
+    const ne = Math.round(n * 0.1);
+    for (let i = 0; i < ne; i++) {
+      let u, v;
+      if (rnd() < 0.75) { v = (rnd() < 0.5 ? -1 : 1) * rr(0.95, 1); u = rr(0.06, 0.97) * mdwRayTop(v); }
+      else { v = rr(-1, 1); u = mdwRayTop(v) * rr(0.975, 1); }
+      pt(To, u, v, 0, p, nn); pt(Tc, u, v, 0, p0, null);
+      cloud.add(p, p0, MDW.ray, 0.42 * ga * MDW_AK / MDW.rayDens, SIZE * 0.8, 1, -1, encNormal(nn));
+    }
+    if (F.anchors && (k === 0 || k === (nR >> 1))) {
+      pt(To, 0.99, 0, 0, p, null); pt(Tc, 0.99, 0, 0, p0, null);
+      F.anchors.push({ p: p.slice(), p0: p0.slice(), id: F.id });
+    }
+  }
+  // terč: kvítky ve Fibonacciho spirále na vypouklé kopuli (uprostřed zelenkavé, na kraji zlaté a oranžové)
+  const nf = Math.round(170 * q * (rd / 0.08) * (rd / 0.08));
+  for (let i = 0; i < nf; i++) {
+    const f = (i + 0.5) / nf, rr0 = rd * Math.sqrt(f), r = mdwRadial(F, F.phi0 + i * 2.39996);
+    const hh = hd * (1 - f), sl = 2 * hd * rr0 / (rd * rd);
+    const nE = encNormal(norm([A[0] + r[0] * sl, A[1] + r[1] * sl, A[2] + r[2] * sl]));
+    const cc = f > 0.45 && rnd() < 0.35 ? MDW.discDot : mixc(MDW.discIn, MDW.disc, smooth(0.08, 0.5, f));
+    const cx = C[0] + r[0] * rr0 + A[0] * hh, cy = C[1] + r[1] * rr0 + A[1] * hh, cz = C[2] + r[2] * rr0 + A[2] * hh;
+    for (let m = 0; m < 4; m++) {
+      const d = randDir(), s = S * 0.0075, kk = rr(0.85, 1.1);
+      p[0] = cx + d[0] * s; p[1] = cy + d[1] * s; p[2] = cz + d[2] * s;
+      col[0] = cc[0] * kk; col[1] = cc[1] * kk; col[2] = cc[2] * kk;
+      cloud.add(p, p, col, 0.3, SIZE * 0.72, 1, -1, nE);
+    }
+    if ((++cnt & 127) === 127) yield;
+  }
+  const nfl = Math.round(nf * 1.0), nA = encNormal(A);   // podklad terče, aby mezi kvítky nebyla tma
+  for (let i = 0; i < nfl; i++) {
+    const f = rnd(), rr0 = rd * 1.02 * Math.sqrt(f), r = mdwRadial(F, rnd() * 6.2832), hh = hd * (1 - f) - 0.004 * S;
+    p[0] = C[0] + r[0] * rr0 + A[0] * hh; p[1] = C[1] + r[1] * rr0 + A[1] * hh; p[2] = C[2] + r[2] * rr0 + A[2] * hh;
+    cloud.add(p, p, mul(mixc(MDW.discIn, MDW.disc, smooth(0.08, 0.5, f)), 0.8), 0.16, SIZE, 1, -1, nA);
+  }
+  yield;
+  // zelený zákrov pod terčem (je vidět zezadu)
+  const nb = Math.round(380 * q * (rd / 0.08) * (rd / 0.08));
+  for (let i = 0; i < nb; i++) {
+    const f = rnd(), rr0 = rd * 1.12 * Math.sqrt(f), a = rnd() * 6.2832, r = mdwRadial(F, a);
+    const hh = -S * 0.07 * (1 - f) - 0.006 * S, nrm = norm(add(mul(r, 0.6), mul(A, -1)));
+    const bf = (a * 20 / 6.2832 + f * 2) % 1;
+    p[0] = C[0] + r[0] * rr0 + A[0] * hh; p[1] = C[1] + r[1] * rr0 + A[1] * hh; p[2] = C[2] + r[2] * rr0 + A[2] * hh;
+    cloud.add(p, p, mul(mixc(MDW.bract, MDW.greenLight, 0.2), mdwLit(nrm) * (bf < 0.12 ? 0.6 : 1) * rr(0.85, 1.1)), 0.3, SIZE * 0.9, 1, -1, encNormal(nrm));
+  }
+  if (F.anthers) for (let k = 0; k < 6; k++) {
+    const r = mdwRadial(F, rnd() * 6.2832), f = rr(0.25, 0.8);
+    F.anthers.push(add(add(C, mul(r, rd * Math.sqrt(f))), mul(A, hd * (1 - f) + 0.01 * S)));
+  }
+}
+// poupě kopretiny: zelený knoflík zákrovu, nahoře žlutozelený střed a náznak bílých paprsků
+function mdwDaisyBud(cloud, C, A, r) {
+  const n = Math.round(1100 * QG * (r / 0.045) * (r / 0.045));
+  for (let i = 0; i < n; i++) {
+    const d = randDir(), up = dot(d, A), e = madd(d, A, -0.3 * up);     // trochu zploštělé
+    const p = madd(C, e, r);
+    let c, al = 0.34;
+    if (up > 0.55) c = mul(mixc([0.62, 0.72, 0.16], [0.95, 0.8, 0.2], rnd() * 0.6), rr(0.85, 1.1));
+    else if (up > 0.3) { c = mul(MDW.ray, rr(0.7, 0.9)); al = 0.22; }
+    else c = mul(MDW.bract, mdwLit(d) * rr(0.85, 1.1));
+    cloud.add(p, p, c, al, SIZE * 0.85, 1, -1, encNormal(d));
+  }
+}
+
+/* ---- VLČÍ MÁK: 4 zmačkané vlnité plátky (2 vnější větší), černá skvrna, tobolka s hvězdicí, tmavé tyčinky ---- */
+const mdwPopW = (u) => 0.2 + 0.8 * Math.sin(Math.min(1, u * 1.35) * 1.5708);
+function* mdwPoppy(cloud, F) {
+  mdwFrame(F);
+  const S = F.S, q = QG * (F.q || 1), C = F.C, A = F.A, R1 = F.R1, R2 = F.R2, GOLD = 0.6180339887;
+  const o = [0, 0, 0], oc = [0, 0, 0], nn = [0, 0, 0], col = [0, 0, 0];
+  let cnt = 0;
+  for (let k = 0; k < 4; k++) {
+    const outer = (k & 1) === 0, phi = F.phi0 + k * 1.5708 + rr(-0.12, 0.12);
+    const L = S * (outer ? rr(1.0, 1.08) : rr(0.86, 0.95)), hw = outer ? rr(0.98, 1.08) : rr(0.86, 0.96);
+    const rb = 0.07 * S, hb = outer ? 0 : 0.025 * S;
+    const To = mdwBend(L, outer ? rr(0.5, 0.62) : rr(0.3, 0.42), outer ? rr(0.6, 0.8) : rr(0.45, 0.62), rr(-0.05, 0.25), 24);
+    const Tc = mdwBend(L * 0.92, 0.08, 0.22, 0.05, 24);
+    const f1 = rr(15, 19), p1 = rr(0, 6.28), p2 = rr(0, 6.28), p3 = rr(0, 6.28), p4 = rr(0, 6.28), tone = rr(0.9, 1.06);
+    const wAt = (u, j) => (rb + 0.5 * (To.rad[j] + To.rad[j + 1])) * mdwPopW(u);
+    const cdf = mdwCdf(wAt, 24);
+    let area = 0; for (let j = 0; j < 24; j++) area += wAt((j + 0.5) / 24, j) * 2 * hw * L / 24;
+    const top = (v) => 1 - 0.3 * v * v + 0.035 * Math.sin(v * 9 + p4);              // zaoblený, zvlněný okraj
+    const crum = (a, u) => S * (0.03 * Math.sin(a * f1 + p1 + u * 3) * smooth(0.1, 0.7, u)   // paprsčité záhyby
+      + 0.016 * Math.sin(u * 21 + a * 6 + p2) + 0.01 * Math.sin(a * 37 + u * 13 + p3));      // drobné zmačkání
+    const pt = (T, u, v, h, out, nrm) => {
+      mdwAt(T, u);
+      const th = MDW_T[0], R = rb + MDW_T[1], H = hb + MDW_T[2];
+      const a = phi + v * hw * mdwPopW(u), ca = Math.cos(a), sa = Math.sin(a);
+      const rx = R1[0] * ca + R2[0] * sa, ry = R1[1] * ca + R2[1] * sa, rz = R1[2] * ca + R2[2] * sa;
+      const st = Math.sin(th), ct = Math.cos(th);
+      const Dx = -ct * rx + st * A[0], Dy = -ct * ry + st * A[1], Dz = -ct * rz + st * A[2];
+      const d = h + crum(a, u);
+      out[0] = C[0] + A[0] * H + rx * R + Dx * d; out[1] = C[1] + A[1] * H + ry * R + Dy * d; out[2] = C[2] + A[2] * H + rz * R + Dz * d;
+      if (nrm) { nrm[0] = Dx; nrm[1] = Dy; nrm[2] = Dz; }
+      return a;
+    };
+    const n = Math.round(MDW_DENS * q * area), vOff = rnd(), jit = 0.35 / Math.sqrt(n + 1);
+    for (let i = 0; i < n; i++) {
+      const v = clamp((((i * GOLD + vOff) % 1) + rr(-jit, jit)) * 2 - 1, -1, 1), tv = top(v);
+      const u = mdwSample(cdf, (i + 0.5) / n + rr(-jit, jit)) * tv;
+      const ub = 0.19 + 0.04 * Math.sin(v * 7 + p4), blot = u < ub && Math.abs(v) < 0.9;   // černá skvrna u báze
+      if (blot && rnd() < 0.6) continue;
+      const h = (rnd() - 0.5) * 0.008 * S;
+      const a = pt(To, u, v, h, o, nn); pt(Tc, u, v, h, oc, null);
+      if (blot) cloud.add(o, oc, mul(MDW.blotch, rr(0.7, 1.3)), 0.5 * MDW_AK, SIZE, 1, -1, encNormal(nn));
+      else {
+        const sh = (0.86 + 0.24 * Math.cos(a * f1 + p1 + u * 3) * smooth(0.1, 0.7, u)) * tone * rr(0.92, 1.06);   // světlo na záhybech
+        let c = mixc(MDW.poppyDeep, MDW.poppy, smooth(ub, ub + 0.25, u));
+        c = mixc(c, MDW.poppyEdge, smooth(0.8, 1, u / tv) * 0.35);
+        col[0] = c[0] * sh; col[1] = c[1] * sh; col[2] = c[2] * sh;
+        cloud.add(o, oc, col, 0.37 * MDW_AK, SIZE, 1, -1, encNormal(nn));
+      }
+      if ((++cnt & 511) === 511) yield;
+    }
+    const ne = Math.round(n * 0.07);   // světlejší zvlněný okraj
+    for (let i = 0; i < ne; i++) {
+      const v = rr(-1, 1), u = top(v) * rr(0.975, 1);
+      pt(To, u, v, 0, o, nn); pt(Tc, u, v, 0, oc, null);
+      cloud.add(o, oc, mixc(MDW.poppyEdge, MDW.poppy, rnd() * 0.5), 0.42 * MDW_AK, SIZE * 0.85, 1, -1, encNormal(nn));
+    }
+    if (F.anchors && outer) { pt(To, top(0) * 0.98, 0, 0, o, null); pt(Tc, top(0) * 0.98, 0, 0, oc, null); F.anchors.push({ p: o.slice(), p0: oc.slice(), id: F.id }); }
+    yield;
+  }
+  // tobolka: vejčitá, šedozelená, s žebry; nahoře tmavá hvězdicovitá blizna
+  const sc = S / 0.3, hc = S * 0.3, rc = S * 0.12, cb = madd(C, A, 0.02 * S), nRib = 8 + ((rnd() * 3) | 0);
+  const ncap = Math.round(1000 * q * sc * sc);
+  for (let i = 0; i < ncap; i++) {
+    const s = rnd(), a = rnd() * 6.2832, r = mdwRadial(F, a), rib = Math.cos(nRib * a);
+    const rho = rc * Math.pow(Math.sin(Math.PI * (0.1 + 0.82 * s)), 0.6) * (1 + 0.06 * rib);
+    const pp = add(madd(cb, r, rho), mul(A, hc * s));
+    cloud.add(pp, pp, mul(MDW.capsule, mdwLit(r) * (0.82 + 0.18 * rib) * rr(0.9, 1.1)), 0.24, SIZE * 0.85, 1, -1, encNormal(r));
+    if ((++cnt & 511) === 511) yield;
+  }
+  const nsd = Math.round(320 * q * sc * sc), ctop = madd(cb, A, hc * 0.93), nA = encNormal(A);
+  for (let i = 0; i < nsd; i++) {
+    const f = Math.sqrt(rnd()), a = rnd() * 6.2832, r = mdwRadial(F, a), ray = Math.cos(nRib * a) > 0.55;
+    const pp = add(madd(ctop, r, rc * 1.15 * f), mul(A, 0.035 * S * (1 - f * f)));
+    if (ray) cloud.add(pp, pp, mul(MDW.stigma, rr(0.8, 1.2)), 0.6, SIZE * 0.8, 1, -1, nA);
+    else cloud.add(pp, pp, mul(MDW.capsule, rr(0.7, 0.9)), 0.26, SIZE * 0.8, 1, -1, nA);
+  }
+  yield;
+  // věnec tmavých tyčinek kolem tobolky
+  const nst = Math.round(80 * q * sc), every = Math.max(1, Math.ceil(nst / 8));
+  for (let j = 0; j < nst; j++) {
+    const r = mdwRadial(F, rnd() * 6.2832), el = rr(0.45, 1.05), len = S * rr(0.16, 0.24);
+    const base = add(madd(cb, r, rc * 0.75), mul(A, 0.012 * S * rnd()));
+    const dO = add(mul(A, Math.cos(el)), mul(r, Math.sin(el))), dC = add(mul(A, Math.cos(el * 0.35)), mul(r, Math.sin(el * 0.35)));
+    for (let m = 0; m < 5; m++) {
+      const s = (m + rnd()) / 5, po = add(madd(base, dO, len * s), mul(r, len * 0.08 * s * s)), pc = madd(base, dC, len * s);
+      cloud.add(po, pc, [0.12, 0.04, 0.1], 0.3, SIZE * 0.55, 1, -1, -1);
+    }
+    const tO = add(madd(base, dO, len), mul(r, len * 0.08)), tC = madd(base, dC, len);
+    for (let m = 0; m < 4; m++) { const off = mul(randDir(), S * 0.009); cloud.add(add(tO, off), add(tC, off), mul(MDW.stamen, rr(0.8, 1.25)), 0.5, SIZE * 0.8, 1, -1, -1); }
+    const off = mul(randDir(), S * 0.014);
+    cloud.add(add(tO, off), add(tC, off), MDW.pollen, 0.26, SIZE * 0.6, 1, -1, -1);
+    if (F.anthers && j % every === 0) F.anthers.push(tO);
+  }
+}
+// poupě máku: vejčité, chlupaté, visí dolů; když se trhá, prosvítá škvírou červená
+function* mdwPoppyBud(cloud, B, D, Lb, split) {
+  D = norm(D);
+  const [e1, e2] = basis(D), rb = Lb * 0.36, n = Math.round(1500 * QG * (Lb / 0.13) * (Lb / 0.13));
+  for (let i = 0; i < n; i++) {
+    const s = rnd(), a = rnd() * 6.2832, nr = add(mul(e1, Math.cos(a)), mul(e2, Math.sin(a)));
+    const prof = Math.pow(Math.sin(Math.PI * (0.04 + 0.96 * s)), 0.7) * (1 - 0.15 * s * s);
+    const p = add(madd(B, D, Lb * s), mul(nr, rb * prof));
+    const seam = Math.abs(Math.sin(a)) < 0.1 && s > 0.2 && s < 0.92;
+    if (split && seam) cloud.add(p, p, mul(MDW.poppy, rr(0.8, 1.1)), 0.5, SIZE, 1, -1, encNormal(nr));
+    else cloud.add(p, p, mul(mixc(MDW.green, MDW.greenLight, 0.35), mdwLit(nr) * rr(0.85, 1.1)), 0.36, SIZE, 1, -1, encNormal(nr));
+    if ((i & 511) === 511) yield;
+  }
+  for (let i = 0; i < Math.round(70 * QG); i++) {     // štětinky
+    const s = rr(0.05, 0.95), a = rnd() * 6.2832, nr = add(mul(e1, Math.cos(a)), mul(e2, Math.sin(a)));
+    const prof = Math.pow(Math.sin(Math.PI * (0.04 + 0.96 * s)), 0.7) * (1 - 0.15 * s * s);
+    const b = add(madd(B, D, Lb * s), mul(nr, rb * prof));
+    mdwLine(cloud, b, madd(b, nr, Lb * rr(0.06, 0.14)), 3, [0.62, 0.78, 0.5], 0.2, SIZE * 0.5, 1);
+  }
+}
+
+/* ---- CHRPA: šupinatý zákrov, věnec modrých nálevkovitých zubatých kvítků, uprostřed fialový chomáč ---- */
+// vejčitý zákrov se střechovitými šupinami s tmavým třásnitým okrajem (s: −1 dole … sTop nahoře)
+function* mdwInvolucre(cloud, ctr, A, R1, R2, rI, hI, sTop, q) {
+  const n = Math.round(MDW_DENS * q * 6.2832 * rI * hI * (1 + sTop) * 0.6);
+  const p = [0, 0, 0];
+  for (let i = 0; i < n; i++) {
+    const s = rr(-1, sTop), a = rnd() * 6.2832, ca = Math.cos(a), sa = Math.sin(a);
+    const rx = R1[0] * ca + R2[0] * sa, ry = R1[1] * ca + R2[1] * sa, rz = R1[2] * ca + R2[2] * sa;
+    const rho = rI * Math.sqrt(Math.max(0, 1 - s * s));
+    const rowF = (s + 1) * 4.2, row = Math.floor(rowF), fr = rowF - row, cf = (a / 6.2832 * 7 + row * 0.5) % 1, e = 2 * cf - 1;
+    const edgeY = 0.95 - 0.4 * e * e;
+    let c = MDW.bract, al = 0.34, push = 0;
+    if (fr > edgeY) c = mul(MDW.bract, 0.85);
+    else if (fr > edgeY - 0.2) {
+      c = MDW.bractEdge; al = 0.4;
+      if (rnd() < 0.25) { c = MDW.fringe; al = 0.22; push = 0.1 * rI; }    // bělavé třásně
+    }
+    const gr = 2 * rho / (rI * rI), ga = 2 * s / hI;
+    const nrm = norm([rx * gr + A[0] * ga, ry * gr + A[1] * ga, rz * gr + A[2] * ga]);
+    p[0] = ctr[0] + rx * (rho + push) + A[0] * hI * s; p[1] = ctr[1] + ry * (rho + push) + A[1] * hI * s; p[2] = ctr[2] + rz * (rho + push) + A[2] * hI * s;
+    cloud.add(p, p, mul(c, mdwLit(nrm) * rr(0.9, 1.1)), al, SIZE * 0.85, 1, -1, encNormal(nrm));
+    if ((i & 511) === 511) yield;
+  }
+}
+function* mdwCorn(cloud, F) {
+  mdwFrame(F);
+  const S = F.S, q = QG * (F.q || 1), C = F.C, A = F.A, ga = MDW.cornGlow;
+  const p = [0, 0, 0], p0 = [0, 0, 0], col = [0, 0, 0], nO = [0, 0, 0];
+  const rI = S * 0.3, hI = S * 0.5;
+  let cnt = 0;
+  yield* mdwInvolucre(cloud, madd(C, A, -hI * 0.55), A, F.R1, F.R2, rI, hI, 0.75, q);
+  // vnější kvítky – nálevky s 5–7 nepravidelnými špičatými zuby, odstávají šikmo ven
+  const nF = 9 + ((rnd() * 4) | 0), rho1 = 0.235;
+  for (let k = 0; k < nF; k++) {
+    const r = mdwRadial(F, F.phi0 + (k + rr(-0.2, 0.2)) * 6.283185 / nF);
+    const al = rr(1.0, 1.3), alc = al * 0.3, Lf = S * rr(0.88, 1.1);
+    const dO = norm(add(mul(A, Math.cos(al)), mul(r, Math.sin(al)))), dC = norm(add(mul(A, Math.cos(alc)), mul(r, Math.sin(alc))));
+    const frm = (d) => { const b = norm(sub(A, mul(d, dot(A, d)))); return [cross(d, b), b]; };
+    const [aO, bO] = frm(dO), [aC, bC] = frm(dC);
+    const bx = add(madd(C, r, rI * 0.45), mul(A, -0.06 * S));
+    const m = 5 + ((rnd() * 3) | 0), tl = [], tph = rnd();
+    for (let j = 0; j < m; j++) tl.push(rr(0.2, 0.42));
+    const area = 6.2832 * Lf * Lf * (0.035 + 0.2 / 3.4 + rho1 * 0.31 * 0.5);
+    const n = Math.round(MDW_DENS * q * area * 0.9), rhoMax = Lf * (rho1 + 0.45 * 0.62);
+    for (let i = 0, tries = 0; i < n && tries < n * 14; tries++) {
+      const s = rnd() * 1.45, b = rnd() * 6.2832;
+      const x = b / 6.2832 * m + tph, j = Math.floor(x), tt = x - j, tri = 1 - Math.abs(2 * tt - 1);
+      if (s > 1 + tl[j % m] * Math.pow(tri, 1.3)) continue;
+      const rhoO = s <= 1 ? Lf * (0.035 + 0.2 * Math.pow(s, 2.4)) : Lf * (rho1 + (s - 1) * 0.62);
+      if (rnd() * rhoMax > rhoO + 0.02 * Lf) continue;     // rovnoměrně na plochu
+      const rhoC = s <= 1 ? rhoO * 0.7 : Lf * (rho1 * 0.7 + (s - 1) * 0.15);
+      const ax = Lf * (s <= 1 ? s : 1 + (s - 1) * 0.5), lift = Lf * 0.12 * s * s;
+      const cs = Math.cos(b), sn = Math.sin(b);
+      nO[0] = aO[0] * cs + bO[0] * sn; nO[1] = aO[1] * cs + bO[1] * sn; nO[2] = aO[2] * cs + bO[2] * sn;
+      const nCx = aC[0] * cs + bC[0] * sn, nCy = aC[1] * cs + bC[1] * sn, nCz = aC[2] * cs + bC[2] * sn;
+      p[0] = bx[0] + dO[0] * ax + A[0] * lift + nO[0] * rhoO; p[1] = bx[1] + dO[1] * ax + A[1] * lift + nO[1] * rhoO; p[2] = bx[2] + dO[2] * ax + A[2] * lift + nO[2] * rhoO;
+      p0[0] = bx[0] + dC[0] * ax * 0.92 + nCx * rhoC; p0[1] = bx[1] + dC[1] * ax * 0.92 + nCy * rhoC; p0[2] = bx[2] + dC[2] * ax * 0.92 + nCz * rhoC;
+      let c = mixc(MDW.corn, MDW.cornDeep, (1 - smooth(0.4, 0.85, s)) * 0.7);
+      if (s > 1) c = mixc(c, MDW.cornTip, smooth(1, 1.35, s) * 0.6);
+      const kk = (0.8 + 0.3 * tri) * rr(0.9, 1.08);     // střed zubu světlejší, zářezy tmavší
+      col[0] = c[0] * kk; col[1] = c[1] * kk; col[2] = c[2] * kk;
+      cloud.add(p, p0, col, 0.37 * ga * MDW_AK, SIZE, 1, -1, encNormal(nO));
+      i++;
+      if ((++cnt & 511) === 511) yield;
+    }
+    if (F.anchors && (k === 0 || k === (nF >> 1))) {
+      F.anchors.push({ p: add(madd(bx, dO, Lf * 1.1), mul(A, 0.15 * Lf)), p0: madd(bx, dC, Lf), id: F.id });
+    }
+  }
+  // vnitřní kvítky: fialové trubky s tmavými prašníky a bělavou bliznou
+  const nI = 26 + ((rnd() * 12) | 0);
+  for (let k = 0; k < nI; k++) {
+    const f = Math.sqrt(rnd()), r = mdwRadial(F, rnd() * 6.2832), tilt = f * 0.65;
+    const dir = norm(add(mul(A, Math.cos(tilt)), mul(r, Math.sin(tilt)))), len = S * rr(0.3, 0.42);
+    const base = add(madd(C, r, rI * 0.5 * f), mul(A, -0.05 * S));
+    for (let m = 0; m < 6; m++) {
+      const s = (m + rnd()) / 6, pp = add(madd(base, dir, len * s), mul(randDir(), S * 0.006));
+      cloud.add(pp, pp, mixc(MDW.cornDeep, MDW.cornMid, s), 0.45, SIZE * 0.72, 1, -1, -1);
+    }
+    const tip = madd(base, dir, len);
+    for (let m = 0; m < 4; m++) { const pp = madd(tip, randDir(), S * 0.012); cloud.add(pp, pp, mul(MDW.cornAnther, rr(0.8, 1.3)), 0.6, SIZE * 0.8, 1, -1, -1); }
+    const ps = madd(tip, dir, S * 0.02);
+    cloud.add(ps, ps, [0.86, 0.82, 1.0], 0.35, SIZE * 0.6, 1, -1, -1);
+    if (F.anthers && k < 4) F.anthers.push(tip);
+  }
+}
+
+/* ---- ZVONEK: převislý modrofialový zvonek s 5 špičatými cípy ohrnutými ven, bělavá čnělka, zelený kalich ---- */
+// B = místo uchycení (nahoře), D = směr k ústí (u převislého dolů), L = délka
+function* mdwBell(cloud, B, D, L, q, sw, anthers, bud) {
+  D = norm(D);
+  const [e1, e2] = basis(D), ph = rnd() * 6.2832, ga = MDW.bellGlow, ln = bud ? 0.78 : 1;
+  const p = [0, 0, 0], p0 = [0, 0, 0], nn = [0, 0, 0], col = [0, 0, 0];
+  const n = Math.round(MDW_DENS * q * 6.2832 * L * L * 0.27 * ln), rhoMax = L * (0.37 + 0.7 * Math.pow(0.26, 1.6));
+  let cnt = 0;
+  for (let i = 0, tries = 0; i < n && tries < n * 10; tries++) {
+    const s = rnd() * 1.06, b = rnd() * 6.2832;
+    const x = (b + ph) / 6.2832 * 5, tt = x - Math.floor(x), tri = 1 - Math.abs(2 * tt - 1);
+    if (s > 0.84 + 0.22 * Math.pow(tri, 1.3)) continue;
+    const base = L * (0.1 + 0.26 * Math.pow(s, 0.75)) * (1 + 0.04 * (2 * tri - 1));
+    let rho = base;
+    if (bud) rho *= 1 - 0.7 * smooth(0.55, 1.05, s);                                         // poupě: zavřené, špičaté
+    else rho += L * 0.7 * Math.pow(Math.max(0, s - 0.8), 1.6) * (0.6 + 0.4 * tri);          // cípy se ohrnují ven
+    if (rnd() * rhoMax > rho + 0.03 * L) continue;
+    const rhoC = base * (1 - 0.45 * smooth(0.5, 1.05, s));
+    const cs = Math.cos(b), sn = Math.sin(b);
+    nn[0] = e1[0] * cs + e2[0] * sn; nn[1] = e1[1] * cs + e2[1] * sn; nn[2] = e1[2] * cs + e2[2] * sn;
+    const ax = L * s * ln;
+    p[0] = B[0] + D[0] * ax + nn[0] * rho; p[1] = B[1] + D[1] * ax + nn[1] * rho; p[2] = B[2] + D[2] * ax + nn[2] * rho;
+    p0[0] = B[0] + D[0] * ax * 0.9 + nn[0] * rhoC; p0[1] = B[1] + D[1] * ax * 0.9 + nn[1] * rhoC; p0[2] = B[2] + D[2] * ax * 0.9 + nn[2] * rhoC;
+    let c = mixc(MDW.bellDeep, MDW.bell, smooth(0, 0.45, s));
+    c = mixc(c, MDW.bellTip, smooth(0.78, 1.0, s) * tri * 0.55);
+    const kk = (0.86 + 0.18 * tri) * rr(0.9, 1.08);
+    col[0] = c[0] * kk; col[1] = c[1] * kk; col[2] = c[2] * kk;
+    cloud.add(p, p0, col, 0.37 * ga * MDW_AK, SIZE, sw, -1, encNormal(nn));
+    i++;
+    if ((++cnt & 511) === 511) yield;
+  }
+  if (!bud) {   // čnělka s trojlaločnou bliznou
+    const a0 = madd(B, D, L * 0.12), tip = madd(B, D, L * 0.86);
+    mdwLine(cloud, a0, tip, 14, [0.95, 0.92, 0.82], 0.36, SIZE * 0.6, sw);
+    for (let k = 0; k < 3; k++) {
+      const a = ph + k * 2.094, dk = add(mul(e1, Math.cos(a)), mul(e2, Math.sin(a)));
+      for (let m = 1; m <= 4; m++) { const s = m / 4, pp = add(madd(tip, dk, L * 0.04 * s), mul(D, -L * 0.025 * s * s)); cloud.add(pp, pp, [0.98, 0.95, 0.85], 0.4, SIZE * 0.6, sw, -1, -1); }
+    }
+    if (anthers) anthers.push(tip);
+  }
+  for (let k = 0; k < 5; k++) {   // kalich: 5 úzkých zelených cípů odstává ven
+    const a = ph + k * 1.2566 + 0.63, nr = add(mul(e1, Math.cos(a)), mul(e2, Math.sin(a)));
+    const b0 = add(madd(B, D, L * 0.06), mul(nr, L * 0.09));
+    mdwLine(cloud, b0, madd(b0, norm(madd(nr, D, -0.35)), L * 0.3), 9, mul(MDW.green, mdwLit(nr) * 1.1), 0.36, SIZE * 0.7, sw);
+  }
+}
+// stonek zvonku: dole do svazku, nahoře pokračuje ven z kytice, na konci se sklání; zvonky visí na krátkých stopkách
+function* mdwBellStem(cloud, B, psi, el, id) {
+  const { d, p } = onDome(psi, el, MDW_DOME_R * 0.88);
+  const hz = Math.hypot(d[0], d[2]) || 1, out = [d[0] / hz, 0, d[2] / hz], side = [-out[2], 0, out[0]];
+  const dir = norm(add(d, [0, 0.8, 0]));
+  const st = mdwStem(cloud, p, dir, 0.012, 0.01, true);
+  const ln = rr(0.6, 0.8);
+  const P1 = madd(p, dir, ln * 0.35), P2 = add(madd(p, out, ln * 0.6), [0, ln * 0.62, 0]), P3 = add(madd(p, out, ln * 0.9), [0, ln * rr(0.25, 0.4), 0]);
+  const rs = mdwStemSeg(cloud, p, P1, P2, P3, 0.01, 0.006, st.sw(1), 1);
+  const anth = [], nb = 3 + ((rnd() * 3) | 0);
+  for (let k = 0; k < nb; k++) {
+    const s = 0.28 + 0.72 * k / (nb - 1), node = rs.at(s), sd = k & 1 ? 1 : -1, sw = rs.sw(s);
+    const pd = norm(add(add(mul(side, sd * 0.8), mul(out, 0.5)), [0, -0.2, 0])), bb = madd(node, pd, rr(0.04, 0.07));
+    mdwLine(cloud, node, bb, 10, mul(MDW.green, 1.1), 0.36, SIZE * 0.7, sw);
+    const D = norm(add(add(mul(out, 0.35), mul(side, sd * 0.2)), [0, -1, 0]));
+    const bud = k === nb - 1 && rnd() < 0.6;
+    yield* mdwBell(cloud, bb, D, rr(0.15, 0.19) * (bud ? 0.8 : 1), QG, sw, anth, bud);
+  }
+  B.flowers.push({ C: rs.at(0.6), A: norm(add(out, [0, -0.5, 0])), anthers: anth });
+  B.anchors.push({ p: rs.at(1), p0: rs.at(1), id });
+  return st;
+}
+// větvička se 3 zvonky pro „podrž a vyroste“. U nového květu míří osa +y k divákovi a lokální +z je vždy dolů
+// (kolmo k ose, k zemi) → větvička stoupá k −z (nahoru) a stáčí se do strany, zvonky visí k +z a trochu k divákovi
+function* mdwBellSprig(cloud, F) {
+  const q = QG * (F.q || 1), sx = rnd() < 0.5 ? -1 : 1;
+  const st = mdwStemSeg(cloud, [0, 0, 0], [0, 0.12, -0.25], [sx * 0.12, 0.2, -0.62], [sx * 0.32, 0.22, -0.66], 0.012, 0.008, 1, 1);
+  for (let k = 0; k < 3; k++) {
+    const s = 0.42 + 0.29 * k, node = st.at(s), sd = k & 1 ? 1 : -1, bb = add(node, [sd * 0.07, 0.02, 0.02]);
+    mdwLine(cloud, node, bb, 10, mul(MDW.green, 1.1), 0.36, SIZE * 0.7, 1);
+    yield* mdwBell(cloud, bb, [sd * 0.25, 0.3, 1], rr(0.28, 0.32), q, 1, F.anthers, false);
+  }
+}
+
+/* ---- ZELEŇ: tenké stonky, úzké listy, stébla, klasy a lipnice ---- */
+// stonek ze svazku k vrcholu top (tam míří ve směru dir); lower = i spodní část pod svazkem
+function mdwStem(cloud, top, dir, r0, r1, lower, tan) {
+  const G = BUNDLE, ox = rr(-0.12, 0.12), oz = rr(-0.12, 0.12), mid = [G[0] + ox * 0.3, G[1], G[2] + oz * 0.3];
+  if (lower) { const bottom = [G[0] + ox, BOTTOM, G[2] + oz]; mdwStemSeg(cloud, bottom, add(bottom, [0, 0.4, 0]), sub(mid, [0, 0.4, 0]), mid, 0.024, 0.022, 0, 0.12); }
+  return mdwStemSeg(cloud, mid, add(mid, [top[0] * 0.15, 0.6, top[2] * 0.15]), madd(top, dir, -(tan || 0.55)), top, r0, r1, 0.12, 1);
+}
+// tenký stonek (Bézierova křivka) – méně bodů na délku než u lilií, aby tenké stonky nesvítily víc než květy
+function mdwStemSeg(cloud, P0, P1, P2, P3, r0, r1, sw0, sw1) {
+  let len = 0, prev = P0;
+  for (let i = 1; i <= 20; i++) { const q = bez(P0, P1, P2, P3, i / 20); len += vdist(prev, q); prev = q; }
+  const n = Math.round(len * MDW_STEM * QG), nph = rr(0, 6.28), sw = (s) => lerp(sw0, sw1, Math.pow(s, 1.5));
+  for (let i = 0; i < n; i++) {
+    const s = rnd(), T = norm(bezD(P0, P1, P2, P3, s)), [e1, e2] = basis(T), al = rnd() * 6.2832;
+    const nr = add(mul(e1, Math.cos(al)), mul(e2, Math.sin(al)));
+    const p = madd(madd(bez(P0, P1, P2, P3, s), nr, lerp(r0, r1, s) * rr(0.92, 1.08)), e1, Math.sin(s * 23 + nph) * 0.003);
+    const lit = 0.4 + 0.6 * Math.max(0, dot(nr, LIGHT));
+    cloud.add(p, p, mul(mixc(COLORS.stem, COLORS.stemLight, lit * 0.6), 0.6 + 0.6 * lit), 0.36, SIZE * 0.9, sw(s), -1, encNormal(nr));
+  }
+  return { at: (s) => bez(P0, P1, P2, P3, s), sw };
+}
+// chloupky na stonku máku
+function mdwHairs(cloud, st, n) {
+  for (let i = 0; i < Math.round(n * QG); i++) {
+    const s = rr(0.35, 0.99), p = st.at(s), T = norm(sub(st.at(Math.min(1, s + 0.01)), st.at(s - 0.01))), d = norm(cross(T, randDir()));
+    const b = madd(p, d, 0.012);
+    mdwLine(cloud, b, add(madd(b, d, rr(0.012, 0.024)), mul(T, 0.006)), 3, [0.6, 0.76, 0.48], 0.2, SIZE * 0.5, st.sw(s));
+  }
+}
+// úzký list / stéblo trávy: žlábkovitě složené, dlouze zašpičatělé, stočené
+function mdwBlade(cloud, S0, out, Ll, Wl, elev, bend, sw0, c0, c1, dens) {
+  const up = [0, 1, 0], side = norm(cross(up, out)), N = 32, cp = [], ct = [];
+  let p = S0.slice();
+  for (let j = 0; j <= N; j++) {
+    const th = elev + bend * Math.pow(j / N, 1.4), T = norm(add(mul(up, Math.cos(th)), mul(out, Math.sin(th))));
+    cp.push(p.slice()); ct.push(T); p = madd(p, T, Ll / N);
+  }
+  const shape = (u) => Math.min(1, 0.55 + u * 6) * (1 - Math.pow(u, 1.8));
+  const twist = rr(-1.2, 1.2), n = Math.round(dens * QG * Ll * Wl * 1.1);
+  for (let i = 0; i < n; i++) {
+    let u; do { u = rnd(); } while (rnd() > shape(u));
+    const mid = rnd() < 0.2, v = mid ? rr(-0.08, 0.08) : rr(-1, 1);
+    const f = u * N; let j = f | 0; if (j >= N) j = N - 1; const fr = f - j;
+    const c = mixc(cp[j], cp[j + 1], fr), T = norm(mixc(ct[j], ct[j + 1], fr));
+    const Nn = norm(cross(T, side)), tw = twist * u, ctw = Math.cos(tw), stw = Math.sin(tw);
+    const W2 = add(mul(side, ctw), mul(Nn, stw)), N2 = add(mul(Nn, ctw), mul(side, -stw));
+    const w = Wl * shape(u), q2 = add(madd(c, W2, v * w), mul(N2, w * 0.4 * Math.abs(v)));
+    const cc = mixc(c0, c1, smooth(0.5, 1, u) * 0.5 + (mid ? 0.4 : 0)), lit = 0.45 + 0.55 * Math.abs(dot(N2, LIGHT));
+    cloud.add(q2, q2, mul(cc, (0.6 + 0.6 * lit) * rr(0.85, 1.15)), 0.36, SIZE * 0.9, sw0 + 0.4 * u, -1, encNormal(N2));
+  }
+}
+// klas (jako žito): klásky střídavě do dvou řad, z každého dlouhá osina
+function mdwEar(cloud, psi, el, R) {
+  const { d, p } = onDome(psi, el, R), dir = norm(add(d, [0, 1.3, 0]));
+  mdwStem(cloud, p, dir, 0.008, 0.006, false);
+  const [e1] = basis(dir), Le = rr(0.2, 0.28), n = 12 + ((rnd() * 6) | 0);
+  for (let j = 0; j < n; j++) {
+    const s = (j + 0.5) / n, sd = j & 1 ? 1 : -1, sz = 1 - 0.35 * s, c = madd(p, dir, Le * s);
+    const ax = norm(add(dir, mul(e1, sd * 0.55))), ctr = add(madd(c, e1, sd * 0.012), mul(ax, 0.016 * sz));
+    const [f1, f2] = basis(ax);
+    for (let m = 0; m < Math.round(28 * QG + 2); m++) {
+      const g = randDir(), pp = add(add(madd(ctr, ax, g[0] * 0.024 * sz), mul(f1, g[1] * 0.011 * sz)), mul(f2, g[2] * 0.011 * sz));
+      cloud.add(pp, pp, mul(MDW.ear, mdwLit(g) * rr(0.85, 1.1)), 0.4, SIZE * 0.8, 1, -1, -1);
+    }
+    const a0 = madd(ctr, ax, 0.02 * sz);
+    mdwLine(cloud, a0, madd(a0, norm(add(dir, mul(e1, sd * 0.2))), rr(0.08, 0.13)), 9, MDW.awn, 0.2, SIZE * 0.5, 1);
+  }
+}
+// lipnice: vzdušná lata drobných klásků na tenkých větévkách (do fialova)
+function mdwPanicle(cloud, psi, el, R) {
+  const { d, p } = onDome(psi, el, R), dir = norm(add(d, [0, 1.4, 0]));
+  mdwStem(cloud, p, dir, 0.007, 0.005, false);
+  const [e1, e2] = basis(dir), Lp = rr(0.22, 0.3);
+  mdwLine(cloud, p, madd(p, dir, Lp), 24, [0.5, 0.62, 0.3], 0.3, SIZE * 0.55, 1);
+  for (const s of [0.12, 0.36, 0.6, 0.84]) {
+    const nb = 3 + ((rnd() * 3) | 0), a0 = rnd() * 6.2832, b = madd(p, dir, Lp * s);
+    for (let k = 0; k < nb; k++) {
+      const a = a0 + k * 6.2832 / nb, bd = norm(add(mul(dir, 0.8), add(mul(e1, Math.cos(a) * 0.9), mul(e2, Math.sin(a) * 0.9))));
+      const bl = Lp * (1 - s) * rr(0.5, 0.8), e = madd(b, bd, bl);
+      mdwLine(cloud, b, e, 8, [0.5, 0.62, 0.3], 0.25, SIZE * 0.5, 1);
+      for (let m = 0; m < 4; m++) {
+        const c = madd(b, bd, bl * (0.45 + 0.55 * m / 3)), cc = mixc([0.62, 0.58, 0.34], [0.56, 0.36, 0.52], rnd());
+        for (let z = 0; z < 5; z++) { const pp = madd(c, randDir(), 0.006); cloud.add(pp, pp, cc, 0.38, SIZE * 0.7, 1, -1, -1); }
+      }
+    }
+  }
+}
+
+/* ---- ROZMÍSTĚNÍ ---- */
+// místa po kopuli (Fibonacciho spirála) a druhy tak, aby vedle sebe nebyly stejné
+function mdwLayout() {
+  const N = MDW_COUNTS[0] + MDW_COUNTS[1] + MDW_COUNTS[2], z0 = Math.sin(-0.42), pts = [];
+  for (let i = 0; i < N; i++) {
+    const z = 1 - (1 - z0) * (i + 0.6) / N;
+    pts.push({ psi: (i * 137.508 + 15 + rr(-7, 7)) % 360, el: Math.asin(z) * 57.2958 + rr(-3, 3), kind: -1 });
+  }
+  const pos = pts.map((P) => onDome(P.psi, P.el, 1).p), left = MDW_COUNTS.slice(), order = pts.map((_, i) => i);
+  for (let i = order.length - 1; i > 0; i--) { const j = (rnd() * (i + 1)) | 0; const t = order[i]; order[i] = order[j]; order[j] = t; }
+  for (const i of order) {
+    let best = -1, bs = 1e9;
+    for (let k = 0; k < 3; k++) {
+      if (!left[k]) continue;
+      let sc = rnd() * 0.05 - left[k] * 0.03;
+      for (let j = 0; j < N; j++) if (pts[j].kind === k) { const dd = vdist(pos[i], pos[j]); sc += Math.exp(-dd * dd / 0.25); }
+      if (sc < bs) { bs = sc; best = k; }
+    }
+    pts[i].kind = best; left[best]--;
+  }
+  return pts;
+}
+function* buildMeadow(cloud, B) {
+  const uppers = [], lay = mdwLayout();
+  for (let i = 0; i < lay.length; i++) {
+    const { psi, el, kind } = lay[i];
+    const { d, p } = onDome(psi, el, MDW_DOME_R + [0.06, 0.02, -0.04][kind] + rr(-0.05, 0.05));
+    const F = { C: p, A: norm(add(add(d, [0, 0.35, 0]), mul(randDir(), 0.12))), phi0: rr(0, 6.28), id: i, anchors: B.anchors, anthers: [] };
+    let top;
+    if (kind === 0) { F.S = rr(0.28, 0.32); yield* mdwDaisy(cloud, F); top = madd(F.C, F.A, -0.09 * F.S); }
+    else if (kind === 1) { F.S = rr(0.31, 0.35); yield* mdwPoppy(cloud, F); top = madd(F.C, F.A, -0.02 * F.S); }
+    else { F.S = rr(0.17, 0.2); yield* mdwCorn(cloud, F); top = madd(F.C, F.A, -0.75 * F.S); }
+    const st = mdwStem(cloud, top, F.A, 0.015, 0.011, true);
+    if (kind === 1) mdwHairs(cloud, st, 90);
+    uppers.push(st);
+    B.flowers.push({ C: F.C, A: F.A, anthers: F.anthers });
+    yield;
+  }
+  // zvonky mezi ostatními květy, převislé ven z kytice
+  for (let k = 0; k < 4; k++) uppers.push(yield* mdwBellStem(cloud, B, 55 + k * 90 + rr(-12, 12), rr(-6, 26), 200 + k));
+  // poupata: [druh, azimut °, výška °] – máky převislé, chrpy, kopretiny
+  const buds = [[1, 20, 30], [1, 160, 8], [1, 285, 40], [2, 105, 45], [2, 235, 15], [2, 330, 60], [0, 70, 62], [0, 200, 52]];
+  for (const [kind, psi, el] of buds) {
+    const { d, p } = onDome(psi + rr(-8, 8), el + rr(-5, 5), MDW_DOME_R * rr(1.08, 1.16));
+    if (kind === 1) {
+      const hz = Math.hypot(d[0], d[2]) || 1, D = norm([d[0] / hz * 0.45, -1, d[2] / hz * 0.45]);
+      uppers.push(mdwStem(cloud, p, D, 0.011, 0.009, false, 0.3));
+      yield* mdwPoppyBud(cloud, p, D, rr(0.12, 0.15), rnd() < 0.5);
+    } else if (kind === 2) {
+      const A = norm(add(d, [0, 0.6, 0])), [R1, R2] = basis(A), r = 0.034;
+      yield* mdwInvolucre(cloud, p, A, R1, R2, r, r * 1.5, 0.95, QG);
+      for (let i = 0; i < Math.round(80 * QG); i++) { const pp = add(madd(p, A, r * 1.45), mul(randDir(), 0.012)); cloud.add(pp, pp, mul(MDW.corn, rr(0.7, 1.1)), 0.5, SIZE * 0.8, 1, -1, -1); }
+      uppers.push(mdwStem(cloud, madd(p, A, -r * 1.45), A, 0.01, 0.008, false));
+    } else {
+      const A = norm(add(d, [0, 0.6, 0]));
+      mdwDaisyBud(cloud, p, A, 0.045);
+      uppers.push(mdwStem(cloud, madd(p, A, -0.04), A, 0.011, 0.009, false));
+    }
+    yield;
+  }
+  // klasy a lipnice vyčnívají nad květy
+  for (let k = 0; k < 5; k++) mdwEar(cloud, k * 72 + rr(10, 40), rr(40, 72), MDW_DOME_R * rr(1.0, 1.08));
+  for (let k = 0; k < 3; k++) mdwPanicle(cloud, k * 120 + rr(50, 80), rr(20, 60), MDW_DOME_R * rr(1.14, 1.24));
+  yield;
+  // úzké listy nízko u stonků, stébla trávy vykukují mezi květy, pár listů u svazku
+  let k = 0;
+  for (const st of uppers) {
+    if (rnd() < 0.7) {
+      const s = rr(0.05, 0.3), psi = k * 2.39996 + rr(-0.3, 0.3);
+      mdwBlade(cloud, st.at(s), [Math.cos(psi), 0, Math.sin(psi)], rr(0.6, 1.0), rr(0.026, 0.04), rr(0.5, 0.85), rr(0.9, 1.5), st.sw(s), MDW.green, MDW.greenLight, 15000);
+    }
+    if (rnd() < 0.4) {
+      const s = rr(0.5, 0.72), q = st.at(s), a0 = Math.atan2(q[2], q[0]) + rr(-0.5, 0.5);
+      mdwBlade(cloud, q, [Math.cos(a0), 0, Math.sin(a0)], rr(0.8, 1.2), rr(0.01, 0.016), rr(0.15, 0.45), rr(0.5, 1.0), st.sw(s), MDW.grass, MDW.grassLight, 12000);
+    }
+    if ((++k & 3) === 0) yield;
+  }
+  for (let j = 0; j < 6; j++, k++) {
+    const psi = k * 2.39996, out = [Math.cos(psi), 0, Math.sin(psi)];
+    mdwBlade(cloud, add(BUNDLE, mul(out, 0.04)), out, rr(0.9, 1.3), rr(0.024, 0.034), rr(0.4, 0.8), rr(1.0, 1.6), 0.15, MDW.grass, MDW.grassLight, 15000);
+  }
+}
+// jedna hlava pro „podrž a vyroste“: náhodně kopretina, mák, chrpa nebo větvička zvonků (základ v [0,0,0], osa +y)
+function* meadowHead(cloud, F) {
+  const r = rnd();
+  F.phi0 = rr(0, 6.28);
+  if (r < 0.3)       { F.S = rr(0.34, 0.38); F.C = [0, 0.07 * F.S, 0]; yield* mdwDaisy(cloud, F); }
+  else if (r < 0.55) { F.S = rr(0.38, 0.42); yield* mdwPoppy(cloud, F); }
+  else if (r < 0.8)  { F.S = rr(0.27, 0.3); F.C = [0, 0.75 * F.S, 0]; yield* mdwCorn(cloud, F); }
+  else yield* mdwBellSprig(cloud, F);
+}
 // ===== END LUCNI =====
 
 /* -------------------------------------------------------------------
