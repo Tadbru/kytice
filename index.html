@@ -158,7 +158,7 @@ const SIZE = 0.0145 * DOT_SIZE;      // základní velikost tečky ve světovýc
    ÚLOŽIŠTĚ BODŮ
    na bod: pos(3) pos0(3) start(3) barva+alfa(4) [velikost, fáze, vítr, extra](4) normála(1)
    pos0 = poloha v napůl zavřeném květu (pro rozevření), start = poloha v úvodní mlze
-   extra: -1 běžný bod, -2 skvrna, 0..1 = poloha na světelném vlákně
+   extra: -1 běžný bod, -2 skvrna, -3 třpyt, -4 plátek stejně barevný z obou stran (růže), 0..1 = poloha na světelném vlákně
    ===================================================================== */
 const STRIDE = 18;
 class Cloud {
@@ -663,22 +663,22 @@ function* lilyHead(cloud, F) {
 // ===== BEGIN RUZE =====
 // růže: ~30 plátků ve spirále po zlatém úhlu – vnitřní těsně zavinuté do šišky, vnější rozevřené s okrajem
 // ohrnutým ven; pod květem zelená češule a 5 kališních lístků; stonky s trny a zpeřené listy
-const ROSE_DENSITY = 2400;          // bodů na jednotku plochy plátku (víc = hustší růže)
+const ROSE_DENSITY = 3700;          // bodů na jednotku plochy plátku (víc = hustší růže)
 const ROSE_DOME_R  = 1.35;          // jak daleko od středu kytice růže sedí
 // barvy: hlavní, stín uvnitř květu, světlý okraj, báze plátku; glow = jas (krémová svítí sama, má ho nejmíň)
 const ROSE_COLORS = [
-  { petal: [0.86, 0.03, 0.08], deep: [0.40, 0.00, 0.04], edge: [1.00, 0.24, 0.22], base: [0.92, 0.30, 0.10], glow: 1.05 }, // červená
-  { petal: [0.60, 0.01, 0.07], deep: [0.30, 0.00, 0.04], edge: [0.86, 0.12, 0.16], base: [0.70, 0.14, 0.06], glow: 0.95 }, // tmavě červená
-  { petal: [1.00, 0.36, 0.56], deep: [0.62, 0.08, 0.26], edge: [1.00, 0.66, 0.80], base: [1.00, 0.72, 0.52], glow: 1.05 }, // růžová
-  { petal: [1.00, 0.62, 0.72], deep: [0.78, 0.30, 0.42], edge: [1.00, 0.86, 0.90], base: [1.00, 0.86, 0.62], glow: 1.00 }, // světle růžová
-  { petal: [1.00, 0.88, 0.66], deep: [0.80, 0.60, 0.34], edge: [1.00, 0.96, 0.88], base: [1.00, 0.90, 0.48], glow: 0.90 }, // krémová
+  { petal: [0.96, 0.03, 0.06], deep: [0.52, 0.00, 0.03], edge: [1.00, 0.26, 0.20], base: [1.00, 0.30, 0.08], glow: 1.10 }, // červená
+  { petal: [0.72, 0.01, 0.06], deep: [0.38, 0.00, 0.03], edge: [0.96, 0.12, 0.14], base: [0.80, 0.12, 0.05], glow: 1.05 }, // tmavě červená
+  { petal: [1.00, 0.20, 0.48], deep: [0.78, 0.08, 0.32], edge: [1.00, 0.52, 0.74], base: [1.00, 0.56, 0.46], glow: 0.95 }, // růžová
+  { petal: [1.00, 0.38, 0.60], deep: [0.90, 0.22, 0.44], edge: [1.00, 0.66, 0.82], base: [1.00, 0.72, 0.56], glow: 0.95 }, // světle růžová
+  { petal: [1.00, 0.78, 0.50], deep: [0.84, 0.52, 0.24], edge: [1.00, 0.92, 0.78], base: [1.00, 0.84, 0.36], glow: 0.72 }, // krémová
 ];
 const ROSE_LEAF = [0.10, 0.40, 0.11], ROSE_LEAF_LIGHT = [0.42, 0.70, 0.18], ROSE_THORN = [0.5, 0.26, 0.1];
 // růže: [azimut ° (0 = vpředu), výška °, velikost, barva (index do ROSE_COLORS)]
 const ROSE_LAYOUT = [
   [ 26, -14, 0.73, 0], [ 77, -14, 0.70, 2], [129, -14, 0.72, 4], [180, -14, 0.71, 1],
-  [231, -14, 0.73, 3], [283, -14, 0.70, 0], [334, -14, 0.72, 2],
-  [  0,  20, 0.73, 3], [ 60,  20, 0.71, 1], [120,  20, 0.72, 0], [180,  20, 0.70, 2], [240,  20, 0.73, 0], [300,  20, 0.71, 4],
+  [231, -14, 0.73, 3], [283, -14, 0.70, 0], [334, -14, 0.72, 3],
+  [  0,  20, 0.73, 2], [ 60,  20, 0.71, 1], [120,  20, 0.72, 0], [180,  20, 0.70, 2], [240,  20, 0.73, 0], [300,  20, 0.71, 4],
   [ 30,  52, 0.69, 0], [120,  52, 0.70, 3], [210,  52, 0.69, 4], [300,  52, 0.70, 2],
   [ 75,  88, 0.68, 0],   // nahoře
 ];
@@ -735,7 +735,7 @@ function roseSampleU(cdf, xIn) {
 }
 function roseColor(F, P, u, out) {
   const C = F.col;
-  let c = mixc(C.petal, C.deep, clamp((1 - P.f) * 0.5 + (1 - smooth(0, 0.6, u)) * 0.4, 0, 1));   // uvnitř a dole stín
+  let c = mixc(C.petal, C.deep, clamp((1 - P.f) * 0.4 + (1 - smooth(0, 0.5, u)) * 0.3, 0, 1));   // uvnitř a dole stín
   c = mixc(c, C.base, (1 - smooth(0, 0.15, u)) * 0.55);
   c = mixc(c, C.edge, smooth(0.8, 1, u) * lerp(0.25, 0.5, P.f));
   const k = P.tone * (0.9 + 0.2 * rnd());
@@ -767,7 +767,9 @@ function* roseSteps(cloud, F) {
   const GOLD = 0.6180339887, o = { p: [0, 0, 0], n: [0, 0, 0] }, oc = { p: [0, 0, 0], n: [0, 0, 0] }, c = [0, 0, 0];
   let cnt = 0;
   for (const P of petals) {
-    const n = Math.round(ROSE_DENSITY * q * P.area * lerp(1.5, 1, P.f));
+    // vnitřní plátky jsou ve skutečnosti schované → jen řídká plocha (jinak se slijí do mlhy), zato jasný okraj
+    const inner = 1 - smooth(0.25, 0.8, P.f);
+    const n = Math.round(ROSE_DENSITY * q * P.area * lerp(1, 0.3, inner));
     const vOff = rnd(), jit = 0.35 / Math.sqrt(n + 1);
     for (let i = 0; i < n; i++) {
       const v = clamp((((i * GOLD + vOff) % 1) + rr(-jit, jit)) * 2 - 1, -1, 1);
@@ -775,15 +777,15 @@ function* roseSteps(cloud, F) {
       const h = (rnd() - 0.5) * 0.012 * P.L;
       rosePoint(F, P, P.To, u, v, h, o); rosePoint(F, P, P.Tc, u, v, h, oc);
       roseColor(F, P, u, c);
-      cloud.add(o.p, oc.p, c, 0.37 * ga * lerp(0.75, 1, P.f), SIZE, 1, -1, encNormal(o.n));
+      cloud.add(o.p, oc.p, c, 0.5 * ga * lerp(0.7, 1, P.f), SIZE * 1.2, 1, -4, encNormal(o.n));
       if ((++cnt & 511) === 511) yield;
     }
     // světlejší horní okraj – z něj je vidět spirála plátků
-    const ne = Math.round(n * 0.12) + 6;
+    const ne = Math.round(n * lerp(0.12, 0.5, inner)) + 6;
     for (let i = 0; i < ne; i++) {
       const v = rr(-1, 1), u = roseTop(P, v) * rr(0.975, 1);
       rosePoint(F, P, P.To, u, v, 0, o); rosePoint(F, P, P.Tc, u, v, 0, oc);
-      cloud.add(o.p, oc.p, mixc(col.edge, col.petal, rr(0, 0.35)), 0.44 * ga, SIZE * 0.85, 1, -1, encNormal(o.n));
+      cloud.add(o.p, oc.p, mixc(col.edge, col.petal, rr(0, 0.35)), 0.55 * ga, SIZE * 0.9, 1, -4, encNormal(o.n));
       if ((++cnt & 511) === 511) yield;
     }
   }
@@ -888,7 +890,7 @@ function* buildRoses(cloud, B) {
   const uppers = [];
   for (let i = 0; i < ROSE_LAYOUT.length; i++) {
     const [psi, el, S, ci] = ROSE_LAYOUT[i], { d, p } = onDome(psi, el, ROSE_DOME_R);
-    const F = { C: p, A: norm(add(d, [0, 0.35, 0])), S, b: 1, K: 28 + ((rnd() * 6) | 0), col: ROSE_COLORS[ci],
+    const F = { C: p, A: norm(add(d, [0, 0.35, 0])), S, b: 1, K: 24 + ((rnd() * 5) | 0), col: ROSE_COLORS[ci],
                 phi0: rr(0, 6.28), id: i, anchors: B.anchors, anthers: [] };
     yield* roseSteps(cloud, F);
     yield* roseCalyx(cloud, F, 1);
@@ -923,7 +925,7 @@ function* buildRoses(cloud, B) {
 }
 function* roseHead(cloud, F) {
   const r = rnd();
-  Object.assign(F, { S: rr(0.58, 0.66), b: 1, K: 30 + ((rnd() * 4) | 0), phi0: rr(0, 6.28),
+  Object.assign(F, { S: rr(0.58, 0.66), b: 1, K: 26 + ((rnd() * 4) | 0), phi0: rr(0, 6.28),
                      col: ROSE_COLORS[r < 0.35 ? 0 : r < 0.5 ? 1 : r < 0.7 ? 2 : r < 0.85 ? 3 : 4] });
   yield* roseSteps(cloud, F);
   yield* roseCalyx(cloud, F, 1);
@@ -1062,7 +1064,7 @@ function* tulSteps(cloud, F) {
       const u = tulSampleU(P.cdf, (i + 0.5) / n + rr(-jit, jit)), h = (rnd() - 0.5) * 0.01 * P.L;
       tulPoint(F, P, P.To, u, v, h, o); tulPoint(F, P, P.Tc, u, v, h, oc);
       tulColor(F, P, u, v, c);
-      cloud.add(o.p, oc.p, c, 0.4 * ga, SIZE, 1, -1, tulNorm(P, o.n));
+      cloud.add(o.p, oc.p, c, 0.55 * ga, SIZE * 1.15, 1, -4, tulNorm(P, o.n));   // -4: uvnitř pohárku stejná barva jako zvenku
       if ((++cnt & 511) === 511) yield;
     }
     // světlejší lem – z něj je vidět obrys každého lístku
@@ -1070,7 +1072,7 @@ function* tulSteps(cloud, F) {
     for (let i = 0; i < ne; i++) {
       const u = rr(0.06, 1), v = (rnd() < 0.5 ? -1 : 1) * rr(0.965, 1);
       tulPoint(F, P, P.To, u, v, 0, o); tulPoint(F, P, P.Tc, u, v, 0, oc);
-      cloud.add(o.p, oc.p, mul(mixc(col.edge, col.petal, rr(0, 0.4)), P.tone), 0.44 * ga, SIZE * 0.85, 1, -1, tulNorm(P, o.n));
+      cloud.add(o.p, oc.p, mul(mixc(col.edge, col.petal, rr(0, 0.4)), P.tone), 0.6 * ga, SIZE * 0.9, 1, -4, tulNorm(P, o.n));
       if ((++cnt & 511) === 511) yield;
     }
   }
@@ -1948,7 +1950,7 @@ function generate() {
   // automatické zarámování: výška a poloměr kytice kolem svislé osy (bez mlhy, třpytu a vláken); platí pro všechny druhy
   const ys = [], rs = [];
   for (let i = 0; i < N; i += 3) {
-    const o = i * STRIDE; if (DATA[o + 16] >= 0 || DATA[o + 16] < -2.5 || DATA[o + 12] < 0.15) continue;
+    const o = i * STRIDE, ex = DATA[o + 16]; if (ex >= 0 || (ex < -2.5 && ex > -3.5) || DATA[o + 12] < 0.15) continue;
     ys.push(DATA[o + 1]); rs.push(Math.hypot(DATA[o], DATA[o + 2]));
   }
   ys.sort((a, b) => a - b); rs.sort((a, b) => a - b);
@@ -2183,7 +2185,7 @@ void main(){
     fall = clamp((uDust - aStart.z * 0.55) / 0.45, 0.0, 1.0);
   }
   float flash = 0.0;
-  if (aMisc.w < -2.5) {              // třpyt: pomalu krouží kolem kytice a občas se rozzáří
+  if (aMisc.w < -2.5 && aMisc.w > -3.5) {   // třpyt: pomalu krouží kolem kytice a občas se rozzáří
     float an = uTime * (0.04 + 0.07 * h1(ph * 5.1));
     float cs = cos(an), sn = sin(an);
     tgt.xz = mat2(cs, sn, -sn, cs) * tgt.xz;
@@ -2227,7 +2229,8 @@ void main(){
   if (aNorm >= 0.0) {     // rubová strana plátků/listů je bledší a tmavší
     vec3 n = uRot * (uXf * decN(aNorm));
     float f = dot(n, normalize(vec3(-c.x, -c.y, depth)));
-    vec3 back = aMisc.w < -1.5 ? vec3(0.78, 0.3, 0.42) : mix(col, vec3(dot(col, vec3(0.35, 0.5, 0.15))) * vec3(1.1, 0.95, 0.95), 0.45) * 0.72;
+    vec3 back = aMisc.w < -3.5 ? col * 0.86                          // růže: plátek je z obou stran stejně barevný
+              : aMisc.w < -1.5 ? vec3(0.78, 0.3, 0.42) : mix(col, vec3(dot(col, vec3(0.35, 0.5, 0.15))) * vec3(1.1, 0.95, 0.95), 0.45) * 0.72;
     col = mix(back, col, smoothstep(-0.3, 0.3, f));
     a *= mix(0.36, 1.0, smoothstep(0.05, 0.55, abs(f)));   // plocha viděná z boku svítí méně (jinak se přepálí)
   }
