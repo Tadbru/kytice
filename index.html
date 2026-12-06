@@ -2023,6 +2023,7 @@ function requestMorph(dir) {
   if (!job && !nextSet) startJob((cur.type + 1) % TYPES.length);
 }
 function startMorph() {
+  for (const f of flowers) f.crumble = 0;   // nově vyrostlé květy starého druhu se rozpadnou na prach
   morph = { old: cur, t: 0, dir: wantMorph };
   cur = nextSet; nextSet = null; wantMorph = 0;
   N = cur.n; DATA = cur.data;
@@ -2047,6 +2048,10 @@ const DPR_CAP = IS_MOBILE ? 1.5 : 2;
 const INTRO = INTRO_SECONDS, OPEN = OPEN_SECONDS;
 let yaw = 0, pitch = DEF_PITCH, zoom = 1, yawVel = ROTATION_SPEED, motion = 0, retention = 0;
 let dragging = false, resetting = false, frozen = false;
+let press = null;            // prst/myš dole bez tažení: ťuknutí otáčení nechá, podržení ho zastaví
+let autoDir = 1;             // samovolné otáčení pokračuje směrem posledního švihnutí
+const velHist = [];          // [čas, yaw] při tažení → rychlost při puštění z posledních ~80 ms
+const HOLD_BRAKE = 0.22;     // po kolika sekundách podržení se kytice začne zastavovat (ťuknutí je kratší)
 let time = 0, introT = 0, resScale = 1, drawFrac = 1;
 let lastMoveT = 0;
 
@@ -2066,7 +2071,7 @@ canvas.addEventListener("pointerdown", (e) => {
   if (introT < INTRO + OPEN) skipIntro();          // klepnutí přeskočí úvodní animaci
   resetting = false;
   if (pointers.size === 1) {
-    dragging = true; lastMoveT = now;
+    lastMoveT = now; press = { t0: performance.now() };
     hold = { id: e.pointerId, x: e.clientX, y: e.clientY, t0: now, world: null, fired: false, acc: 0 };
   } else hold = null;                               // druhý prst = zoom, žádný nový květ
   if (pointers.size === 2) {
@@ -2082,6 +2087,9 @@ canvas.addEventListener("pointermove", (e) => {
     pt.moved = true;
     if (hold && hold.id === e.pointerId && !hold.fired) hold = null;   // táhne → otáčí, nic neroste
   }
+  if (pt.moved && !dragging && pointers.size === 1) {   // začátek tažení (i zbylým prstem po zoomu)
+    dragging = true; lastMoveT = evT(e); velHist.length = 0; velHist.push([lastMoveT, yaw]);
+  }
   if (pointers.size >= 2 && pinch) {
     const [a, b] = [...pointers.values()];
     zoom = clamp(pinch.zoom * pinch.d / (Math.hypot(a.x - b.x, a.y - b.y) || 1), ZMIN, ZMAX);
@@ -2095,7 +2103,19 @@ canvas.addEventListener("pointermove", (e) => {
   const dt = Math.max(8, now - lastMoveT) / 1000;
   yawVel = lerp(yawVel, clamp(dYaw / dt, -8, 8), 0.5);
   lastMoveT = now;
+  velHist.push([now, yaw]);
+  while (velHist.length > 2 && now - velHist[0][0] > 150) velHist.shift();
 });
+// rychlost při puštění: průměr za posledních ~80 ms tažení; když se prst před puštěním zpomalil
+// nebo zastavil, doběh plynule slábne (žádný skok mezi „dobíhá“ a „stojí“)
+function releaseVel(now) {
+  const n = velHist.length; if (n < 2) return 0;
+  const last = velHist[n - 1], gap = now - last[0];
+  if (gap > 130) return 0;
+  let i = n - 2; while (i > 0 && last[0] - velHist[i - 1][0] <= 80) i--;
+  const a = velHist[i], dt = Math.max(0.008, (last[0] - a[0]) / 1000);
+  return clamp((last[1] - a[1]) / dt, -8, 8) * (1 - smooth(40, 130, gap));
+}
 function endPointer(e) {
   const pt = pointers.get(e.pointerId); if (!pt) return;
   pointers.delete(e.pointerId);
@@ -2109,9 +2129,12 @@ function endPointer(e) {
   }
   if (pointers.size < 2) pinch = null;
   if (pointers.size === 0) {
-    dragging = false;
-    if (now - lastMoveT > 90) yawVel = 0;   // pustil po zastavení → žádná setrvačnost
-    else if (pt.moved && Math.abs(yawVel) >= SPIN_TO_MORPH) requestMorph(Math.sign(yawVel));   // silné švihnutí → další druh
+    if (dragging) {                          // ťuknutí a podržení rychlost nemění
+      yawVel = releaseVel(now);
+      if (Math.abs(yawVel) > 0.3) autoDir = Math.sign(yawVel);
+      if (pt.moved && Math.abs(yawVel) >= SPIN_TO_MORPH) requestMorph(Math.sign(yawVel));   // silné švihnutí → další druh
+    }
+    dragging = false; press = null;
   }
 }
 canvas.addEventListener("pointerup", endPointer);
@@ -2131,7 +2154,9 @@ function updateCamera(dt) {
     yawVel = 0;
     if (Math.abs(ty - yaw) < 0.002 && Math.abs(zoom - 1) < 0.002) resetting = false;
   } else if (!dragging) {
-    yawVel += (ROTATION_SPEED - yawVel) * (1 - Math.exp(-dt * 1.1));   // setrvačnost → zpět do pomalého otáčení
+    const held = press && pointers.size === 1 ? (performance.now() - press.t0) / 1000 : 0;
+    if (held > HOLD_BRAKE) yawVel *= Math.exp(-dt * 12 * smooth(HOLD_BRAKE, HOLD_BRAKE + 0.2, held));   // podržení: kytice se plynule zastaví
+    else yawVel += (autoDir * ROTATION_SPEED - yawVel) * (1 - Math.exp(-dt * 0.9));   // setrvačnost → plynule zpět do pomalého otáčení
     yaw += yawVel * dt;
   }
   const target = clamp((Math.abs(yawVel) - 0.25) / 1.6, 0, 1);
@@ -2682,6 +2707,11 @@ function updateFlowers(dt) {
     f.g = clamp(f.t / GROW_SECONDS, 0, 1);
     f.w = clamp((tb - f.life) / WILT_SECONDS, 0, 1);
     f.d = clamp((tb - f.life - WILT_SECONDS * 0.7) / DUST_SECONDS, 0, 1);
+    if (f.crumble !== undefined) {         // proměna kytice: rychle zvadne a rozpadne se
+      f.crumble += dt;
+      f.w = Math.max(f.w, clamp(f.crumble / 0.5, 0, 0.6));
+      f.d = Math.max(f.d, clamp((f.crumble - 0.15) / 1.3, 0, 1));
+    }
     f.open = smooth(0.62, 1, f.g) * (1 - 0.5 * f.w);
     if (f.d >= 1) { releaseFlower(f); flowers.splice(i, 1); }
   }
@@ -2752,6 +2782,7 @@ window.__bouquet = {
   freeze: (b) => { frozen = !!b; },
   setView: (y, p, z) => { yaw = y; pitch = clamp(p, -0.5, 0.42); zoom = clamp(z || 1, ZMIN, ZMAX); yawVel = 0; resetting = false; },
   spin: (v) => { yawVel = v; },
+  cam: () => ({ yaw: +yaw.toFixed(3), vel: +yawVel.toFixed(3), dragging }),
   skipIntro,
   click: () => pollenClick(),
   holdAt: (x, y) => spawnFlower(screenToWorld(x, y)),
