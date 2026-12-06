@@ -612,6 +612,8 @@ function leavesLow(cloud, uppers, nBundle) {
                       kotvy světelných vláken B.anchors.push({ p, p0, id }); mlha, třpyt a vlákna se přidají samy
      head(cloud, F):  jedna hlava pro „podrž a vyroste“ v lokálních souřadnicích (základ v [0,0,0], osa +y),
                       F.q = kvalita (0.85), body pro pyl do F.anthers
+   volitelně newStem(cloud, P0, P1, P2, P3): stonek a listy nového květu po Bézierově křivce (obyčejná funkce,
+                      bez pořadí růstu – to se dopočítá samo); bez ní dostane nový květ liliový stonek
    ===================================================================== */
 /* -------------------------------------------------------------------
    DRUH 1: LILIE – 9 lilií a 4 pupeny dokola
@@ -861,7 +863,7 @@ function roseLeaf(cloud, S0, out, Ll, sway0) {
     const wdir = norm(cross(Nn, dir));
     const ll = Ll * (sd === 0 ? 0.4 : 0.33) * rr(0.9, 1.1), wl = ll * rr(0.5, 0.6);
     const ctr = madd(c, dir, ll * 0.5);
-    const n = Math.round(1100 * QG * ll * wl);
+    const n = Math.round(9000 * QG * ll * wl);
     const lit = 0.45 + 0.55 * Math.abs(dot(Nn, LIGHT)), sw = sway0 + 0.35 * u;
     for (let i = 0; i < n; i++) {
       const s = rr(-1, 1), half = Math.pow(Math.max(0, 1 - s * s), 0.55) * (1 + 0.12 * s), edge = rnd() < 0.15;
@@ -921,6 +923,16 @@ function* buildRoses(cloud, B) {
   for (let j = 0; j < 5; j++, k++) {
     const psi = k * 2.39996, out = [Math.cos(psi), 0, Math.sin(psi)];
     roseLeaf(cloud, add(BUNDLE, mul(out, 0.05)), out, rr(0.6, 0.85), 0.15);
+  }
+}
+// stonek nového květu (podrž a vyroste): trny a jeden až dva zpeřené listy
+function roseNewStem(cloud, P0, P1, P2, P3) {
+  const st = makeStem(cloud, P0, P1, P2, P3, 0.022, 0.017, 0.1, 1);
+  roseThorns(cloud, st, 3 + ((rnd() * 2) | 0));
+  const nl = 1 + (rnd() < 0.6 ? 1 : 0);
+  for (let j = 0; j < nl; j++) {
+    const s = rr(0.3, 0.65), psi = rr(0, 6.28);
+    roseLeaf(cloud, st.at(s), [Math.cos(psi), 0, Math.sin(psi)], rr(0.5, 0.65), st.sw(s));
   }
 }
 function* roseHead(cloud, F) {
@@ -1228,6 +1240,12 @@ function* buildTulips(cloud, B) {
     tulLeaf(cloud, add(BUNDLE, mul(out, 0.05)), out, rr(1.0, 1.3), rr(0.12, 0.16), rr(0.35, 0.6), rr(1.2, 1.7), 0.15);
     yield;
   }
+}
+// stonek nového květu (podrž a vyroste): hladký modrozelený s jedním širokým listem nízko
+function tulNewStem(cloud, P0, P1, P2, P3) {
+  const st = tulStem(cloud, P0, P1, P2, P3, 0.026, 0.02, 0.1, 1);
+  const s = rr(0.12, 0.3), az = rr(0, 6.28);
+  tulLeaf(cloud, st.at(s), [Math.sin(az), 0, Math.cos(az)], rr(0.6, 0.8), rr(0.09, 0.12), rr(0.25, 0.5), rr(0.8, 1.2), st.sw(s));
 }
 function* tulipHead(cloud, F) {
   Object.assign(F, { S: rr(0.8, 0.9), b: rr(0.95, 1.08), b0: 0.04, phi0: rr(0, 6.28), col: TUL_COLORS[(rnd() * TUL_COLORS.length) | 0] });
@@ -1689,6 +1707,15 @@ function* mdwBellSprig(cloud, F) {
 
 /* ---- ZELEŇ: tenké stonky, úzké listy, stébla, klasy a lipnice ---- */
 // stonek ze svazku k vrcholu top (tam míří ve směru dir); lower = i spodní část pod svazkem
+// stonek nového květu (podrž a vyroste): tenký s jedním až dvěma úzkými listy
+function mdwNewStem(cloud, P0, P1, P2, P3) {
+  const st = mdwStemSeg(cloud, P0, P1, P2, P3, 0.012, 0.009, 0.1, 1);
+  const nl = 1 + (rnd() < 0.6 ? 1 : 0);
+  for (let j = 0; j < nl; j++) {
+    const s = rr(0.15, 0.55), psi = rr(0, 6.28);
+    mdwBlade(cloud, st.at(s), [Math.cos(psi), 0, Math.sin(psi)], rr(0.45, 0.7), rr(0.022, 0.032), rr(0.5, 0.85), rr(0.9, 1.4), st.sw(s), MDW.green, MDW.greenLight, 15000);
+  }
+}
 function mdwStem(cloud, top, dir, r0, r1, lower, tan) {
   const G = BUNDLE, ox = rr(-0.12, 0.12), oz = rr(-0.12, 0.12), mid = [G[0] + ox * 0.3, G[1], G[2] + oz * 0.3];
   if (lower) { const bottom = [G[0] + ox, BOTTOM, G[2] + oz]; mdwStemSeg(cloud, bottom, add(bottom, [0, 0.4, 0]), sub(mid, [0, 0.4, 0]), mid, 0.024, 0.022, 0, 0.12); }
@@ -1873,9 +1900,9 @@ function* meadowHead(cloud, F) {
    ------------------------------------------------------------------- */
 const TYPES = [
   { key: "lilie",    name: "lilie",       build: buildLilies, head: lilyHead },
-  { key: "ruze",     name: "růže",        build: buildRoses,  head: roseHead },
-  { key: "tulipany", name: "tulipány",    build: buildTulips, head: tulipHead },
-  { key: "lucni",    name: "luční kvítí", build: buildMeadow, head: meadowHead },
+  { key: "ruze",     name: "růže",        build: buildRoses,  head: roseHead,   newStem: roseNewStem },
+  { key: "tulipany", name: "tulipány",    build: buildTulips, head: tulipHead,  newStem: tulNewStem },
+  { key: "lucni",    name: "luční kvítí", build: buildMeadow, head: meadowHead, newStem: mdwNewStem },
 ];
 
 /* =====================================================================
@@ -2583,6 +2610,23 @@ function resetHeads() {
   }
   queueHead(); queueHead();
 }
+// pořadí růstu pro stonek nového květu nakreslený bez něj: podle polohy podél stonku (listy rostou až po něm),
+// spodek se u nízkých květů ztrácí do mlhy – stejně jako u liliového stonku
+function growAlong(cloud, P0, P1, P2, P3, span, fade) {
+  const M = 48, pts = [];
+  for (let j = 0; j <= M; j++) pts.push(bez(P0, P1, P2, P3, j / M));
+  const a = cloud.a;
+  for (let i = 0; i < cloud.n; i++) {
+    const o = i * STRIDE; let best = 1e9, bj = 0;
+    for (let j = 0; j <= M; j++) {
+      const q = pts[j], dx = a[o] - q[0], dy = a[o + 1] - q[1], dz = a[o + 2] - q[2], d = dx * dx + dy * dy + dz * dz;
+      if (d < best) { best = d; bj = j; }
+    }
+    const s = bj / M;
+    a[o + 6] = s * span + Math.min(0.12, Math.sqrt(best) * 0.2); a[o + 7] = 0; a[o + 8] = rnd();
+    a[o + 12] *= 1.25 * (fade ? smooth(0, 0.4, s) : 1);
+  }
+}
 function spawnFlower(Cw) {
   const head = takeHead(); if (!head) return;
   const R = camera().R, toCam = [R[2], R[5], R[8]];
@@ -2599,12 +2643,17 @@ function spawnFlower(Cw) {
   if (Cw[1] > BUNDLE[1] + 0.45) P0 = add(BUNDLE, [rr(-0.08, 0.08), 0, rr(-0.08, 0.08)]);
   else { P0 = [Cw[0] * 0.8, Cw[1] - 1.1, Cw[2] * 0.8]; fade = true; }
   const P1 = add(P0, [(top[0] - P0[0]) * 0.15, 0.55, (top[2] - P0[2]) * 0.15]);
-  const sc = new Cloud(8000);
-  const st = makeStem(sc, P0, P1, madd(top, A, -0.5), top, 0.024, 0.018, 0.1, 1, { span: 0.45, fade });
-  const nl = 1 + (rnd() < 0.5 ? 1 : 0);
-  for (let j = 0; j < nl; j++) {
-    const s = rr(0.25, 0.6), psi = rr(0, 6.28);
-    makeLeaf(sc, st.at(s), [Math.cos(psi), 0, Math.sin(psi)], rr(0.45, 0.75), rr(0.045, 0.065), rr(0.4, 0.7), rr(0.9, 1.4), st.sw(s), s * 0.45);
+  const sc = new Cloud(8000), P2 = madd(top, A, -0.5), newStem = TYPES[head.type].newStem;
+  if (newStem) {                         // stonek a listy podle druhu (růže s trny, tulipán modrozelený, luční tenký)
+    newStem(sc, P0, P1, P2, top);
+    growAlong(sc, P0, P1, P2, top, 0.45, fade);
+  } else {                               // lilie: hladký stonek a 1–2 dlouhé listy
+    const st = makeStem(sc, P0, P1, P2, top, 0.024, 0.018, 0.1, 1, { span: 0.45, fade });
+    const nl = 1 + (rnd() < 0.5 ? 1 : 0);
+    for (let j = 0; j < nl; j++) {
+      const s = rr(0.25, 0.6), psi = rr(0, 6.28);
+      makeLeaf(sc, st.at(s), [Math.cos(psi), 0, Math.sin(psi)], rr(0.45, 0.75), rr(0.045, 0.065), rr(0.4, 0.7), rr(0.9, 1.4), st.sw(s), s * 0.45);
+    }
   }
   const stem = { data: sc.a.slice(0, sc.n * STRIDE), n: sc.n, buf: null };
   uploadExtra(stem);
