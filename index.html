@@ -100,8 +100,9 @@ function paletteAt(t) {
 }
 
 // telefon / tablet → méně bodů, nižší rozlišení, bez světelné stopy (?mobile=1 / 0 vynutí pro test)
-const params = new URLSearchParams(location.search);
-const IS_MOBILE = params.has("mobile") ? params.get("mobile") === "1"
+// (ve vlákně na pozadí přijde adresa a typ zařízení z hlavní stránky: __SEARCH, __MOBILE)
+const params = new URLSearchParams(typeof __SEARCH === "string" ? __SEARCH : location.search);
+const IS_MOBILE = typeof __MOBILE === "boolean" ? __MOBILE : params.has("mobile") ? params.get("mobile") === "1"
   : !!(window.matchMedia && window.matchMedia("(pointer: coarse)").matches) && Math.min(screen.width, screen.height) < 900;
 const QG = QUALITY * (IS_MOBILE ? MOBILE_QUALITY : 1);   // kvalita, se kterou se body opravdu generují
 
@@ -1938,8 +1939,8 @@ function* morphStarts(set, from) {
     const ir = Math.min(NR - 1, Math.floor(Math.hypot(x, z) / R1 * NR));
     return (iy * NA + ia) * NR + ir;
   };
-  const od = from.data, on = from.n, cellOld = new Uint16Array(on), start = new Uint32Array(NC + 1);
-  for (let i = 0; i < on; i++) { const o = i * STRIDE, c = cellOf(od[o], od[o + 1], od[o + 2]); cellOld[i] = c; start[c + 1]++; }
+  const od = from.data, on = from.n, os = from.stride || STRIDE, cellOld = new Uint16Array(on), start = new Uint32Array(NC + 1);
+  for (let i = 0; i < on; i++) { const o = i * os, c = cellOf(od[o], od[o + 1], od[o + 2]); cellOld[i] = c; start[c + 1]++; }
   for (let c = 0; c < NC; c++) start[c + 1] += start[c];
   const idx = new Uint32Array(on), fill = start.slice(0, NC);
   for (let i = 0; i < on; i++) idx[fill[cellOld[i]]++] = i;
@@ -1953,11 +1954,19 @@ function* morphStarts(set, from) {
       const cc = cellOf(x + (rnd() - 0.5) * j, y + (rnd() - 0.5) * j, z + (rnd() - 0.5) * j);
       if (start[cc + 1] > start[cc]) c = cc;
     }
-    const src = c >= 0 ? idx[start[c] + ((rnd() * (start[c + 1] - start[c])) | 0)] : (rnd() * on) | 0, so = src * STRIDE;
+    const src = c >= 0 ? idx[start[c] + ((rnd() * (start[c + 1] - start[c])) | 0)] : (rnd() * on) | 0, so = src * os;
     nd[o + 6] = od[so]; nd[o + 7] = od[so + 1]; nd[o + 8] = od[so + 2];
     if ((i & 16383) === 0) yield;
   }
 }
+
+/*@@CORE_END@@*/
+// vše nad touto značkou (nastavení, tvary květů, sady bodů) se spustí i ve vlákně na pozadí (Web Worker),
+// takže výpočet dalšího druhu nebrzdí vykreslování; pod ní je jen stránka, WebGL a ovládání
+const CORE_SRC = (() => {
+  try { const s = document.currentScript && document.currentScript.textContent, k = s ? s.indexOf("/*@@" + "CORE_END@@*/") : -1; return k > 0 ? s.slice(0, k) : null; }
+  catch (_) { return null; }
+})();
 
 /* =====================================================================
    PRVNÍ SADA – spouští se až po prvním vykreslení stránky (mezitím svítí CSS záře)
@@ -1993,7 +2002,54 @@ function generate() {
    DALŠÍ SADA NA POZADÍ A PROMĚNA
    ===================================================================== */
 const MORPH_FADE = 0.5, MORPH_SWIRL = 2.2;
-function startJob(type) { job = { type, rng: typeRng(type), gen: buildSet(type, cur), cpu: 0 }; }
+// vlákno na pozadí: dostane druh, spočítá celou sadu a pošle data zpět (bez kopírování);
+// polohy poslední sady si pamatuje, aby z nich mohla začít další proměna
+const WORKER_SRC = `
+;let __pos = null, __n = 0;
+self.onmessage = (e) => {
+  const m = e.data, t0 = performance.now();
+  if (m.pos) { __pos = m.pos; __n = m.n; }
+  rnd = typeRng(m.type);
+  const g = buildSet(m.type, __pos ? { data: __pos, n: __n, stride: 3 } : null);
+  let r; while (!(r = g.next()).done);
+  const set = r.value, n = set.n, d = set.data, pos = new Float32Array(n * 3);
+  for (let i = 0; i < n; i++) { const o = i * STRIDE, j = i * 3; pos[j] = d[o]; pos[j + 1] = d[o + 1]; pos[j + 2] = d[o + 2]; }
+  __pos = pos; __n = n;
+  self.postMessage({ type: m.type, n, data: d, flowers: set.flowers, ms: Math.round(performance.now() - t0) }, [d.buffer]);
+};`;
+let worker = null, workerHas = null;   // workerHas = sada, jejíž polohy vlákno zná
+function makeWorker() {
+  if (!CORE_SRC || typeof Worker === "undefined" || params.get("worker") === "0") return;
+  try {
+    const pre = "const __SEARCH = " + JSON.stringify(location.search) + ", __MOBILE = " + IS_MOBILE + ";" + String.fromCharCode(10);
+    worker = new Worker(URL.createObjectURL(new Blob([pre, CORE_SRC, WORKER_SRC], { type: "text/javascript" })));
+    worker.onmessage = (e) => {
+      const m = e.data; if (!job || !job.worker || job.type !== m.type) return;
+      nextSet = { type: m.type, n: m.n, data: m.data, flowers: m.flowers, buf: null, up: 0, genMs: m.ms };
+      workerHas = nextSet; job = null;
+    };
+    worker.onerror = (e) => {   // vlákno nejde → počítá se postaru po kouscích v hlavním vlákně
+      console.warn("Výpočet na pozadí nejde, počítám v hlavním vlákně:", e.message || e);
+      if (e.preventDefault) e.preventDefault();
+      try { worker.terminate(); } catch (_) {}
+      worker = null; if (job && job.worker) job = null;
+    };
+  } catch (err) { worker = null; }
+}
+function startJob(type) {
+  if (worker) {
+    const msg = { type };
+    if (cur !== workerHas) {   // první sada (spočítaná při načtení) → vlákno dostane její polohy
+      const n = cur.n, d = cur.data, pos = new Float32Array(n * 3);
+      for (let i = 0; i < n; i++) { const o = i * STRIDE, j = i * 3; pos[j] = d[o]; pos[j + 1] = d[o + 1]; pos[j + 2] = d[o + 2]; }
+      msg.pos = pos; msg.n = n; workerHas = cur;
+    }
+    job = { type, worker: true };
+    worker.postMessage(msg, msg.pos ? [msg.pos.buffer] : []);
+    return;
+  }
+  job = { type, rng: typeRng(type), gen: buildSet(type, cur), cpu: 0 };
+}
 function runJob(budgetMs) {
   const saved = rnd; rnd = job.rng;
   const t0 = performance.now(); let r;
@@ -2018,8 +2074,8 @@ function uploadStep(set, all) {
 }
 const setReady = (set) => !gl || (set.buf && set.up >= set.data.byteLength);
 function requestMorph(dir) {
-  if (morph || !cur) return;
-  wantMorph = dir || 1;
+  if (!cur) return;
+  wantMorph = dir || 1;                       // i během proměny: další naváže hned, jak tahle skončí
   if (!job && !nextSet) startJob((cur.type + 1) % TYPES.length);
 }
 function startMorph() {
@@ -2031,7 +2087,7 @@ function startMorph() {
 }
 function updateMorph(dt) {
   if (!morph) return;
-  morph.t += dt;
+  morph.t += dt * (wantMorph ? 1.8 : 1);   // čeká další švih → tahle proměna doběhne rychleji
   if (morph.t >= MORPH_SECONDS + 0.2) { if (gl && morph.old.buf) gl.deleteBuffer(morph.old.buf); morph = null; }
 }
 const morphIntro = () => clamp(morph.t / MORPH_SECONDS, 0, 1) * 1.05;
@@ -2156,7 +2212,7 @@ function updateCamera(dt) {
   } else if (!dragging) {
     const held = press && pointers.size === 1 ? (performance.now() - press.t0) / 1000 : 0;
     if (held > HOLD_BRAKE) yawVel *= Math.exp(-dt * 12 * smooth(HOLD_BRAKE, HOLD_BRAKE + 0.2, held));   // podržení: kytice se plynule zastaví
-    else yawVel += (autoDir * ROTATION_SPEED - yawVel) * (1 - Math.exp(-dt * 0.9));   // setrvačnost → plynule zpět do pomalého otáčení
+    else yawVel += (autoDir * ROTATION_SPEED - yawVel) * (1 - Math.exp(-dt * (wantMorph ? 0.35 : 0.9)));   // setrvačnost → plynule zpět do pomalého otáčení (při čekání na proměnu pomaleji)
     yaw += yawVel * dt;
   }
   const target = clamp((Math.abs(yawVel) - 0.25) / 1.6, 0, 1);
@@ -2733,11 +2789,12 @@ function frame(now) {
   const generating = genQueue.length > 0 && introT >= INTRO + OPEN && !morph;
   if (generating) pumpGen(frozen ? 1000 : 3);   // zásobní květy se dopočítávají po kouscích (~3 ms za snímek)
   // další druh se počítá na pozadí (3 ms za snímek; po švihnutí rychleji), pak se po kouscích nahraje na GPU
+  // s vláknem na pozadí se další druh začne počítat hned (i během proměny), jinak po kouscích, až je klid
   const bgOK = cur && !morph && introT >= INTRO + OPEN;
-  if (bgOK && !job && !nextSet && !genQueue.length) startJob((cur.type + 1) % TYPES.length);
-  if (job && (bgOK || wantMorph)) runJob(frozen ? 1e9 : wantMorph ? 14 : 3);
-  if (nextSet && !job) uploadStep(nextSet, frozen || !!wantMorph);
-  if (wantMorph && nextSet && setReady(nextSet)) startMorph();
+  if (cur && !job && !nextSet && (worker || (bgOK && !genQueue.length))) startJob((cur.type + 1) % TYPES.length);
+  if (job && !job.worker && (bgOK || wantMorph)) runJob(frozen ? 1e9 : wantMorph ? 14 : 3);
+  if (nextSet && !job && !morph) uploadStep(nextSet, frozen || !!wantMorph);   // na GPU až po proměně (jinak 3 sady naráz)
+  if (wantMorph && !morph && nextSet && setReady(nextSet)) startMorph();
   const busy = generating || !!job || !!morph || (nextSet && !setReady(nextSet));
   updateCamera(dt);
   retention = frozen || !USE_TRAILS ? 0 : TRAILS * 0.88 * motion;
@@ -2796,6 +2853,7 @@ window.__bouquet = {
 // start: nejdřív se vykreslí stránka se září, pak se (chvíli) počítají body, pak naběhne úvodní animace
 function start() {
   generate();
+  makeWorker();
   const wantGL = params.get("gl") !== "0";
   if (wantGL) {
     try {
