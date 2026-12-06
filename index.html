@@ -53,6 +53,11 @@ const WILT_SECONDS    = 3.0;     // jak dlouho vadne
 const DUST_SECONDS    = 2.6;     // jak dlouho se rozpadá na prach
 const MAX_NEW_FLOWERS = 4;       // kolik nových květů může být najednou
 
+// proměna: silné švihnutí roztočí kytici a body přetečou do dalšího druhu
+// (lilie → růže → tulipány → luční kvítí → lilie …), pomalé otáčení nic nemění
+const SPIN_TO_MORPH = 3.2;       // jak rychlé švihnutí je potřeba (rad/s)
+const MORPH_SECONDS = 2.6;       // jak dlouho body přetékají do nových květů
+
 // hustota bodů (při QUALITY = 1)
 const PETAL_POINTS   = 3600;   // bodů na jeden plátek (u větší lilie víc)
 const STEM_POINTS    = 620;    // bodů na 1 jednotku délky stonku
@@ -111,7 +116,7 @@ function mulberry32(a) {
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
 }
-const rnd = mulberry32(SEED);
+let rnd = mulberry32(SEED);   // let: výpočet sady na pozadí si dočasně přepne vlastní generátor náhody
 const rr = (a, b) => a + (b - a) * rnd();
 const clamp = (x, a, b) => (x < a ? a : x > b ? b : x);
 const lerp = (a, b, t) => a + (b - a) * t;
@@ -518,6 +523,7 @@ function threadBundle(cloud, A, B, A0, B0, alpha, fade) {
   }
 }
 function makeThreads(cloud, anchors) {
+  if (anchors.length < 2) return;
   const nConn = Math.round(24 * THREADS), nStreak = Math.round(30 * THREADS);
   for (let k = 0; k < nConn; k++) {
     const a = anchors[(rnd() * anchors.length) | 0];
@@ -539,6 +545,7 @@ function makeThreads(cloud, anchors) {
   }
 }
 function makeMist(cloud, centers) {
+  if (!centers.length) centers = [DOME];
   const n = Math.round(MIST_POINTS * QG);
   for (let i = 0; i < n; i++) {
     let p, cc;
@@ -566,11 +573,49 @@ function makeGlitter(cloud) {
 }
 
 /* =====================================================================
-   KYTICE – 9 lilií a 4 pupeny dokola na „kopuli“, stonky se sbíhají do svazku
+   SPOLEČNÉ ROZMÍSTĚNÍ – všechny druhy sedí na stejné „kopuli“ a stonky se sbíhají
+   do stejného svazku, takže při proměně body přetečou jen kousek
+   souřadnice: y nahoru, kamera na začátku kouká z +z (azimut 0° = vpředu)
    ===================================================================== */
 const BUNDLE = [0, -0.95, 0];      // místo, kde se stonky sbíhají do svazku
+const BOTTOM = -2.05;              // spodek stonků
 const DOME = [0, 0.45, 0];         // střed kopule, na které květy sedí (kolem dokola)
 const DOME_R = 1.3;
+function onDome(psiDeg, elDeg, R) {
+  const ps = psiDeg * Math.PI / 180, el = elDeg * Math.PI / 180;
+  const d = [Math.sin(ps) * Math.cos(el), Math.sin(el), Math.cos(ps) * Math.cos(el)];
+  return { d, p: madd(DOME, d, R) };
+}
+// stonek: dole se sbíhá do svazku, nahoře plynule navazuje na osu květu (dir); vrací horní část (pro listy)
+function stemTo(cloud, top, dir, r0, r1) {
+  const G = BUNDLE, ox = rr(-0.13, 0.13), oz = rr(-0.13, 0.13);
+  const bottom = [G[0] + ox, BOTTOM, G[2] + oz], mid = [G[0] + ox * 0.3, G[1], G[2] + oz * 0.3];
+  makeStem(cloud, bottom, add(bottom, [0, 0.4, 0]), sub(mid, [0, 0.4, 0]), mid, 0.03, 0.028, 0, 0.12);
+  return makeStem(cloud, mid, add(mid, [top[0] * 0.15, 0.6, top[2] * 0.15]), madd(top, dir, -0.55), top, r0 || 0.028, r1 || 0.02, 0.12, 1);
+}
+// listy: jeden nízko u každého stonku (uvnitř kytice by se jen překrývaly) + pár u svazku
+function leavesLow(cloud, uppers, nBundle) {
+  let k = 0;
+  uppers.forEach((st) => {
+    const s = rr(0.05, 0.3), psi = k++ * 2.39996 + rr(-0.3, 0.3);
+    makeLeaf(cloud, st.at(s), [Math.cos(psi), 0, Math.sin(psi)], rr(0.7, 1.1), rr(0.06, 0.085), rr(0.4, 0.75), rr(0.9, 1.5), st.sw(s));
+  });
+  for (let j = 0; j < nBundle; j++, k++) {
+    const psi = k * 2.39996, out = [Math.cos(psi), 0, Math.sin(psi)];
+    makeLeaf(cloud, add(BUNDLE, mul(out, 0.05)), out, rr(0.8, 1.1), rr(0.06, 0.08), rr(0.5, 0.8), rr(1.0, 1.5), 0.15);
+  }
+}
+
+/* =====================================================================
+   DRUHY KVĚTIN – každý druh má dvě funkce (generátory, každých pár set bodů „yield“):
+     build(cloud, B): celá kytice; pro každý květ B.flowers.push({ C, A, anthers }) (odkud létá pyl),
+                      kotvy světelných vláken B.anchors.push({ p, p0, id }); mlha, třpyt a vlákna se přidají samy
+     head(cloud, F):  jedna hlava pro „podrž a vyroste“ v lokálních souřadnicích (základ v [0,0,0], osa +y),
+                      F.q = kvalita (0.85), body pro pyl do F.anthers
+   ===================================================================== */
+/* -------------------------------------------------------------------
+   DRUH 1: LILIE – 9 lilií a 4 pupeny dokola
+   ------------------------------------------------------------------- */
 // lilie: [azimut ° (0 = vpředu), výška °, velikost, barva 0–1 (0 = světle růžová … 1 = burgundy)]
 // barvy jsou rozházené tak, aby žádné dva sousední květy neměly podobný odstín
 const LILY_LAYOUT = [
@@ -586,87 +631,198 @@ const LILY_LAYOUT = [
 ];
 // pupeny: [azimut °, výška °, délka, barva špičky 0–1]
 const BUD_LAYOUT = [[65, 52, 0.70, 0.2], [155, 50, 0.64, 0.95], [245, 54, 0.66, 0.4], [335, 48, 0.72, 0.65]];
-function onDome(psiDeg, elDeg, R) {
-  const ps = psiDeg * Math.PI / 180, el = elDeg * Math.PI / 180;
-  const d = [Math.sin(ps) * Math.cos(el), Math.sin(el), Math.cos(ps) * Math.cos(el)];
-  return { d, p: madd(DOME, d, R) };
-}
-let LILIES = [];
-function buildBouquet() {
-  const cloud = new Cloud(Math.round(500000 * QG) + 1000);
-  const anchors = [];
-  const G = BUNDLE, BOTTOM = -2.05;
+function* buildLilies(cloud, B) {
   const uppers = [];
-  // stonek: dole se sbíhá do svazku v bodě G, nahoře plynule navazuje na osu květu
-  function stemTo(top, dir) {
-    const ox = rr(-0.13, 0.13), oz = rr(-0.13, 0.13);
-    const bottom = [G[0] + ox, BOTTOM, G[2] + oz], mid = [G[0] + ox * 0.3, G[1], G[2] + oz * 0.3];
-    makeStem(cloud, bottom, add(bottom, [0, 0.4, 0]), sub(mid, [0, 0.4, 0]), mid, 0.03, 0.028, 0, 0.12);
-    const up = makeStem(cloud, mid, add(mid, [top[0] * 0.15, 0.6, top[2] * 0.15]), madd(top, dir, -0.55), top, 0.028, 0.02, 0.12, 1);
-    uppers.push(up);
-  }
-  LILIES = LILY_LAYOUT.map(([psi, el, L, hue], i) => {
+  const lilies = LILY_LAYOUT.map(([psi, el, L, hue], i) => {
     const { d, p } = onDome(psi, el, DOME_R);
     return { C: p, A: norm(add(d, [0, 0.35, 0])), L, th0: rr(0.34, 0.44), spread: rr(1.05, 1.25), recurve: rr(0.8, 1.3), phi0: rr(0, 6.28),
-             hue, col: paletteAt(hue), id: i, anchors, anthers: [] };
+             hue, col: paletteAt(hue), id: i, anchors: B.anchors, anthers: [] };
   });
-  LILIES.forEach((F) => {
-    makeLily(cloud, F);
-    stemTo(madd(F.C, F.A, -0.02 * F.L), F.A);
-  });
+  for (const F of lilies) {
+    yield* lilySteps(cloud, F);
+    uppers.push(stemTo(cloud, madd(F.C, F.A, -0.02 * F.L), F.A));
+    B.flowers.push({ C: F.C, A: F.A, anthers: F.anthers });
+    yield;
+  }
   BUD_LAYOUT.forEach(([psi, el, Lb, hue], i) => {
     const { d, p } = onDome(psi, el, DOME_R * 0.85), D = norm(add(d, [0, 0.7, 0]));
-    makeBud(cloud, p, D, Lb, Lb * 0.132, 100 + i, anchors, paletteAt(hue).petal);
-    stemTo(p, D);
+    makeBud(cloud, p, D, Lb, Lb * 0.132, 100 + i, B.anchors, paletteAt(hue).petal);
+    uppers.push(stemTo(cloud, p, D));
   });
-  // u každého stonku jeden list nízko (uvnitř kytice by se jen překrývaly), pár listů u svazku
-  let k = 0;
-  uppers.forEach((st) => {
-    const s = rr(0.05, 0.3), psi = k++ * 2.39996 + rr(-0.3, 0.3);
-    makeLeaf(cloud, st.at(s), [Math.cos(psi), 0, Math.sin(psi)], rr(0.7, 1.1), rr(0.06, 0.085), rr(0.4, 0.75), rr(0.9, 1.5), st.sw(s));
-  });
-  for (let j = 0; j < 5; j++, k++) {
-    const psi = k * 2.39996, out = [Math.cos(psi), 0, Math.sin(psi)];
-    makeLeaf(cloud, add(G, mul(out, 0.05)), out, rr(0.8, 1.1), rr(0.06, 0.08), rr(0.5, 0.8), rr(1.0, 1.5), 0.15);
+  yield;
+  leavesLow(cloud, uppers, 5);
+}
+function* lilyHead(cloud, F) {
+  Object.assign(F, { L: rr(0.92, 1.05), th0: rr(0.36, 0.44), spread: rr(1.1, 1.25), recurve: rr(0.8, 1.2), phi0: rr(0, 6.28), col: paletteAt(rnd()) });
+  yield* lilySteps(cloud, F);
+}
+
+/* -------------------------------------------------------------------
+   DRUH 2: RŮŽE   (upravuje se jen mezi značkami BEGIN/END)
+   ------------------------------------------------------------------- */
+// ===== BEGIN RUZE =====
+// DOČASNĚ: dokud nejsou vymodelované růže, ukazují se lilie
+function* buildRoses(cloud, B) { yield* buildLilies(cloud, B); }
+function* roseHead(cloud, F) { yield* lilyHead(cloud, F); }
+// ===== END RUZE =====
+
+/* -------------------------------------------------------------------
+   DRUH 3: TULIPÁNY   (upravuje se jen mezi značkami BEGIN/END)
+   ------------------------------------------------------------------- */
+// ===== BEGIN TULIPANY =====
+// DOČASNĚ: dokud nejsou vymodelované tulipány, ukazují se lilie
+function* buildTulips(cloud, B) { yield* buildLilies(cloud, B); }
+function* tulipHead(cloud, F) { yield* lilyHead(cloud, F); }
+// ===== END TULIPANY =====
+
+/* -------------------------------------------------------------------
+   DRUH 4: LUČNÍ KVÍTÍ – kopretiny, vlčí máky, chrpy, zvonky   (upravuje se jen mezi značkami BEGIN/END)
+   ------------------------------------------------------------------- */
+// ===== BEGIN LUCNI =====
+// DOČASNĚ: dokud není vymodelované luční kvítí, ukazují se lilie
+function* buildMeadow(cloud, B) { yield* buildLilies(cloud, B); }
+function* meadowHead(cloud, F) { yield* lilyHead(cloud, F); }
+// ===== END LUCNI =====
+
+/* -------------------------------------------------------------------
+   POŘADÍ PROMĚNY (silné švihnutí = další druh); ?type=ruze apod. začne rovnou daným druhem
+   ------------------------------------------------------------------- */
+const TYPES = [
+  { key: "lilie",    name: "lilie",       build: buildLilies, head: lilyHead },
+  { key: "ruze",     name: "růže",        build: buildRoses,  head: roseHead },
+  { key: "tulipany", name: "tulipány",    build: buildTulips, head: tulipHead },
+  { key: "lucni",    name: "luční kvítí", build: buildMeadow, head: meadowHead },
+];
+
+/* =====================================================================
+   SADY BODŮ – jedna sada = celá kytice jednoho druhu
+   počítá se po kouscích (generátor) a každý druh má vlastní generátor náhody → vypadá pokaždé stejně
+   ===================================================================== */
+const typeRng = (t) => mulberry32(t === 0 ? SEED : SEED + 7919 * t);
+function* buildSet(type, from) {
+  const cloud = new Cloud(Math.round(520000 * QG) + 1000);
+  const B = { anchors: [], flowers: [], centers: [] };
+  yield* TYPES[type].build(cloud, B);
+  makeThreads(cloud, B.anchors); yield;
+  makeMist(cloud, B.centers.length ? B.centers : B.flowers.map((f) => f.C)); yield;
+  makeGlitter(cloud); yield;
+  // zamíchání na místě → libovolná část bufferu je rovnoměrný výběr (pro ubírání bodů kvůli FPS)
+  const a = cloud.a, n = cloud.n;
+  for (let i = n - 1; i > 0; i--) {
+    const j = (rnd() * (i + 1)) | 0;
+    if (j !== i) { const oi = i * STRIDE, oj = j * STRIDE; for (let k = 0; k < STRIDE; k++) { const t = a[oi + k]; a[oi + k] = a[oj + k]; a[oj + k] = t; } }
+    if ((i & 32767) === 0) yield;
   }
-  makeThreads(cloud, anchors);
-  makeMist(cloud, LILIES.map((F) => F.C));
-  makeGlitter(cloud);
-  return cloud;
+  const set = { type, n, data: a.subarray(0, n * STRIDE), flowers: B.flowers, buf: null, up: 0 };
+  if (from) yield* morphStarts(set, from);
+  return set;
+}
+// proměna: každý nový bod začne tam, kde byl blízký bod staré kytice (mřížka výška × směr × vzdálenost od osy,
+// dotaz s malým rozechvěním, aby nebyly vidět hrany buněk)
+function* morphStarts(set, from) {
+  const NY = 48, NA = 36, NR = 12, Y0 = -2.6, Y1 = 3.4, R1 = 3.2, NC = NY * NA * NR;
+  const cellOf = (x, y, z) => {
+    const iy = clamp(Math.floor((y - Y0) / (Y1 - Y0) * NY), 0, NY - 1);
+    const ia = Math.floor((Math.atan2(x, z) / 6.283185 + 0.5) * NA) % NA;
+    const ir = Math.min(NR - 1, Math.floor(Math.hypot(x, z) / R1 * NR));
+    return (iy * NA + ia) * NR + ir;
+  };
+  const od = from.data, on = from.n, cellOld = new Uint16Array(on), start = new Uint32Array(NC + 1);
+  for (let i = 0; i < on; i++) { const o = i * STRIDE, c = cellOf(od[o], od[o + 1], od[o + 2]); cellOld[i] = c; start[c + 1]++; }
+  for (let c = 0; c < NC; c++) start[c + 1] += start[c];
+  const idx = new Uint32Array(on), fill = start.slice(0, NC);
+  for (let i = 0; i < on; i++) idx[fill[cellOld[i]]++] = i;
+  yield;
+  const nd = set.data;
+  for (let i = 0; i < set.n; i++) {
+    const o = i * STRIDE, x = nd[o], y = nd[o + 1], z = nd[o + 2];
+    let c = -1;
+    for (let k = 0; k < 16 && c < 0; k++) {     // čím déle nic, tím dál hledej
+      const j = 0.14 + k * 0.12;
+      const cc = cellOf(x + (rnd() - 0.5) * j, y + (rnd() - 0.5) * j, z + (rnd() - 0.5) * j);
+      if (start[cc + 1] > start[cc]) c = cc;
+    }
+    const src = c >= 0 ? idx[start[c] + ((rnd() * (start[c + 1] - start[c])) | 0)] : (rnd() * on) | 0, so = src * STRIDE;
+    nd[o + 6] = od[so]; nd[o + 7] = od[so + 1]; nd[o + 8] = od[so + 2];
+    if ((i & 16383) === 0) yield;
+  }
 }
 
 /* =====================================================================
-   SESTAVENÍ BODŮ (zamíchání → libovolná část bufferu je rovnoměrný výběr)
-   spouští se až po prvním vykreslení stránky, mezitím svítí CSS záře
+   PRVNÍ SADA – spouští se až po prvním vykreslení stránky (mezitím svítí CSS záře)
    ===================================================================== */
+let cur = null, nextSet = null, job = null, morph = null, wantMorph = 0;
 let N = 0, DATA = null, yMin = 0, yMax = 1, FRAME = null, CENTER = [0, 0, 0], GEN_MS = 0;
 function generate() {
   const t0 = performance.now();
-  const raw = buildBouquet();
-  N = raw.n;
-  DATA = new Float32Array(N * STRIDE);
-  const perm = new Uint32Array(N);
-  for (let i = 0; i < N; i++) perm[i] = i;
-  for (let i = N - 1; i > 0; i--) { const j = (rnd() * (i + 1)) | 0; const t = perm[i]; perm[i] = perm[j]; perm[j] = t; }
-  const src = raw.a;
-  for (let i = 0; i < N; i++) { const a = perm[i] * STRIDE, b = i * STRIDE; for (let k = 0; k < STRIDE; k++) DATA[b + k] = src[a + k]; }
-  raw.a = null;
+  const type = Math.max(0, TYPES.findIndex((T) => T.key === params.get("type")));
+  const saved = rnd; rnd = typeRng(type);
+  const g = buildSet(type, null); let r;
+  while (!(r = g.next()).done);
+  rnd = saved;
+  cur = r.value; N = cur.n; DATA = cur.data;
   yMin = 1e9; yMax = -1e9;
   for (let i = 0; i < N; i++) { const y = DATA[i * STRIDE + 1]; if (y < yMin) yMin = y; if (y > yMax) yMax = y; }
-  // automatické zarámování: výška a poloměr kytice kolem svislé osy (bez mlhy, třpytu a vláken)
+  // automatické zarámování: výška a poloměr kytice kolem svislé osy (bez mlhy, třpytu a vláken); platí pro všechny druhy
   const ys = [], rs = [];
   for (let i = 0; i < N; i += 3) {
     const o = i * STRIDE; if (DATA[o + 16] >= 0 || DATA[o + 16] < -2.5 || DATA[o + 12] < 0.15) continue;
     ys.push(DATA[o + 1]); rs.push(Math.hypot(DATA[o], DATA[o + 2]));
   }
   ys.sort((a, b) => a - b); rs.sort((a, b) => a - b);
-  const y0 = ys[Math.floor(ys.length * 0.002)], y1 = ys[Math.floor(ys.length * 0.998)], r = rs[Math.floor(rs.length * 0.997)];
-  FRAME = { cy: (y0 + y1) / 2, halfH: (y1 - y0) / 2 * 1.08, r };
+  const y0 = ys[Math.floor(ys.length * 0.002)], y1 = ys[Math.floor(ys.length * 0.998)], rad = rs[Math.floor(rs.length * 0.997)];
+  FRAME = { cy: (y0 + y1) / 2, halfH: (y1 - y0) / 2 * 1.08, r: rad };
   CENTER = [0, FRAME.cy, 0];
   HALF_H = FRAME.halfH; HALF_W = FRAME.r * BASE_DIST / Math.sqrt(BASE_DIST * BASE_DIST - FRAME.r * FRAME.r) * 1.04;
   GEN_MS = Math.round(performance.now() - t0);
   queueHead(); queueHead();   // dvě hlavy pro nové květy se připraví po úvodní animaci (po kouscích)
 }
+
+/* =====================================================================
+   DALŠÍ SADA NA POZADÍ A PROMĚNA
+   ===================================================================== */
+const MORPH_FADE = 0.5, MORPH_SWIRL = 2.2;
+function startJob(type) { job = { type, rng: typeRng(type), gen: buildSet(type, cur), cpu: 0 }; }
+function runJob(budgetMs) {
+  const saved = rnd; rnd = job.rng;
+  const t0 = performance.now(); let r;
+  try { do { r = job.gen.next(); } while (!r.done && performance.now() - t0 < budgetMs); }
+  finally { rnd = saved; }
+  job.cpu += performance.now() - t0;
+  if (r.done) { nextSet = r.value; nextSet.genMs = Math.round(job.cpu); job = null; }
+}
+// nahrání na GPU po 4 MB (celý buffer najednou by na telefonu zaškobrtl)
+function uploadStep(set, all) {
+  if (!gl) return true;
+  const total = set.data.byteLength;
+  if (!set.buf) { set.buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, set.buf); gl.bufferData(gl.ARRAY_BUFFER, total, gl.STATIC_DRAW); set.up = 0; }
+  gl.bindBuffer(gl.ARRAY_BUFFER, set.buf);
+  while (set.up < total) {
+    const end = Math.min(total, set.up + (1 << 22));
+    gl.bufferSubData(gl.ARRAY_BUFFER, set.up, new Float32Array(set.data.buffer, set.data.byteOffset + set.up, (end - set.up) / 4));
+    set.up = end;
+    if (!all) break;
+  }
+  return set.up >= total;
+}
+const setReady = (set) => !gl || (set.buf && set.up >= set.data.byteLength);
+function requestMorph(dir) {
+  if (morph || !cur) return;
+  wantMorph = dir || 1;
+  if (!job && !nextSet) startJob((cur.type + 1) % TYPES.length);
+}
+function startMorph() {
+  morph = { old: cur, t: 0, dir: wantMorph };
+  cur = nextSet; nextSet = null; wantMorph = 0;
+  N = cur.n; DATA = cur.data;
+  resetHeads();
+}
+function updateMorph(dt) {
+  if (!morph) return;
+  morph.t += dt;
+  if (morph.t >= MORPH_SECONDS + 0.2) { if (gl && morph.old.buf) gl.deleteBuffer(morph.old.buf); morph = null; }
+}
+const morphIntro = () => clamp(morph.t / MORPH_SECONDS, 0, 1) * 1.05;
 
 /* =====================================================================
    SCÉNA, KAMERA, OVLÁDÁNÍ
@@ -688,11 +844,13 @@ function resetView() { resetting = true; }
 
 const pointers = new Map();
 let pinch = null, lastTap = 0, lastTapX = 0, lastTapY = 0, hold = null;
-const DRAG_PX = 8;   // o kolik pixelů musí prst ujet, aby to bylo otáčení a ne klik / podržení
+const DRAG_PX = 8;
+// čas vstupní události (ne čas zpracování) → rychlost švihnutí sedí, i když se snímek zrovna opozdí
+const evT = (e) => (e.timeStamp > 0 && e.timeStamp < 1e11 ? e.timeStamp : performance.now());   // o kolik pixelů musí prst ujet, aby to bylo otáčení a ne klik / podržení
 function bindInput(canvas) {
 canvas.addEventListener("pointerdown", (e) => {
   try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
-  const now = performance.now();
+  const now = evT(e);
   pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY, t0: now, moved: false });
   if (introT < INTRO + OPEN) skipIntro();          // klepnutí přeskočí úvodní animaci
   resetting = false;
@@ -719,7 +877,7 @@ canvas.addEventListener("pointermove", (e) => {
     return;
   }
   if (!dragging || !pt.moved) return;
-  const now = performance.now(), k = 3.4 / Math.max(320, Math.min(window.innerWidth, window.innerHeight * 1.2));
+  const now = evT(e), k = 3.4 / Math.max(320, Math.min(window.innerWidth, window.innerHeight * 1.2));
   const dYaw = dx * k;
   yaw += dYaw;
   pitch = clamp(pitch + dy * k * 0.6, -0.5, 0.42);
@@ -730,7 +888,7 @@ canvas.addEventListener("pointermove", (e) => {
 function endPointer(e) {
   const pt = pointers.get(e.pointerId); if (!pt) return;
   pointers.delete(e.pointerId);
-  const now = performance.now();
+  const now = evT(e);
   const holdFired = !!(hold && hold.id === e.pointerId && hold.fired);
   if (hold && hold.id === e.pointerId) hold = null;
   if (!pt.moved && !holdFired && now - pt.t0 < 350 && e.type === "pointerup") {   // klepnutí → pyl, dvojklik → výchozí pohled
@@ -742,6 +900,7 @@ function endPointer(e) {
   if (pointers.size === 0) {
     dragging = false;
     if (now - lastMoveT > 90) yawVel = 0;   // pustil po zastavení → žádná setrvačnost
+    else if (pt.moved && Math.abs(yawVel) >= SPIN_TO_MORPH) requestMorph(Math.sign(yawVel));   // silné švihnutí → další druh
   }
 }
 canvas.addEventListener("pointerup", endPointer);
@@ -808,6 +967,7 @@ uniform vec3 uCoreC; uniform vec2 uCoreR; uniform float uHide;   // falešné za
 uniform float uTime; uniform float uIntro; uniform float uOpen;
 uniform float uYMin; uniform float uYRange;
 uniform float uBright; uniform float uMotion; uniform float uWind; uniform mediump float uStitch;
+uniform float uSwirl; uniform float uDrift; uniform float uStartA;   // úvod z mlhy vs. proměna z jiných květů
 uniform float uMode;                 // 0 = kytice a pyl, 1 = hlava nového květu, 2 = stonek nového květu
 uniform mat3 uXf; uniform vec3 uXt;  // umístění nového květu (lokální → svět)
 uniform float uGrow; uniform float uWilt; uniform float uDust; uniform vec3 uDroop;
@@ -866,9 +1026,9 @@ void main(){
   float hN = clamp((aPos.y - uYMin) / uYRange, 0.0, 1.0);
   float p = clamp((uIntro - hN * 0.5 - h1(ph * 7.13) * 0.1) / 0.42, 0.0, 1.0);
   p = 1.0 - pow(1.0 - p, 3.0);
-  vec3 st = aStart + vec3(sin(uTime * 0.4 + ph * 20.0), cos(uTime * 0.33 + ph * 13.0), sin(uTime * 0.27 + ph * 7.0)) * 0.15;
+  vec3 st = aStart + vec3(sin(uTime * 0.4 + ph * 20.0), cos(uTime * 0.33 + ph * 13.0), sin(uTime * 0.27 + ph * 7.0)) * (0.15 * uDrift);
   vec3 pos = mix(st, tgt, p);
-  float fl = p * (1.0 - p) * 1.2;
+  float fl = p * (1.0 - p) * uSwirl;
   pos.xz = mat2(cos(fl), sin(fl), -sin(fl), cos(fl)) * pos.xz;
   vec3 c = uRot * (pos - uCenter);
   float depth = max(uDist - c.z, 0.05);
@@ -896,7 +1056,7 @@ void main(){
   float tw = 1.0 + (0.14 + 0.32 * uMotion) * sin(uTime * (1.3 + 3.0 * h1(ph * 3.7)) + ph * 80.0);
   // po vláknech běží světlo
   if (aMisc.w >= 0.0) { float q = fract(uTime * 0.11 + ph) * 1.6 - 0.3; a *= 0.55 + 2.4 * exp(-pow((aMisc.w - q) * 9.0, 2.0)); }
-  a *= mix(0.35, 1.0, p);
+  a *= mix(uStartA, 1.0, p);
   vCol = col * tw;
   vA = a * uBright;
 }`;
@@ -915,7 +1075,7 @@ void main(){
 const FADE_VS = `attribute vec2 aP; void main(){ gl_Position = vec4(aP, 0.0, 1.0); }`;
 const FADE_FS = `precision mediump float; uniform vec4 uC; void main(){ gl_FragColor = uC; }`;
 
-let gl = null, prog = null, fadeProg = null, U = {}, fadeU = null, pointBuf = null, quadBuf = null, rendererName = "";
+let gl = null, prog = null, fadeProg = null, U = {}, fadeU = null, quadBuf = null, rendererName = "";
 const ATTRS = [["aPos", 3, 0], ["aPos0", 3, 3], ["aStart", 3, 6], ["aCol", 4, 9], ["aMisc", 4, 13], ["aNorm", 1, 17]];
 
 function compile(type, src) {
@@ -935,10 +1095,10 @@ function initGL() {
   prog = link(VS, FS, ATTRS.map((a) => a[0]));
   fadeProg = link(FADE_VS, FADE_FS, ["aP"]);
   ["uRot", "uCenter", "uDist", "uFocal", "uPx", "uCoreC", "uCoreR", "uHide", "uTime", "uIntro", "uOpen", "uYMin", "uYRange", "uBright", "uMotion", "uWind", "uStitch",
-   "uMode", "uXf", "uXt", "uGrow", "uWilt", "uDust", "uDroop"]
+   "uMode", "uXf", "uXt", "uGrow", "uWilt", "uDust", "uDroop", "uSwirl", "uDrift", "uStartA"]
     .forEach((n) => (U[n] = gl.getUniformLocation(prog, n)));
   fadeU = gl.getUniformLocation(fadeProg, "uC");
-  pointBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, pointBuf); gl.bufferData(gl.ARRAY_BUFFER, DATA, gl.STATIC_DRAW);
+  for (const set of [cur, nextSet, morph && morph.old]) if (set) { set.buf = null; uploadStep(set, true); }   // i po obnovení kontextu
   pol.buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, pol.buf); gl.bufferData(gl.ARRAY_BUFFER, pol.gpu.byteLength, gl.DYNAMIC_DRAW);
   HEAD_POOL.forEach(uploadExtra); flowers.forEach((f) => uploadExtra(f.stem));   // po obnovení kontextu
   quadBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
@@ -975,9 +1135,18 @@ function renderGL(dt) {
   gl.blendFunc(gl.SRC_ALPHA, gl.ONE);   // aditivní míchání – pořadí bodů nehraje roli
   const comp = Math.min(2.2, Math.pow(1 / (drawFrac * QG), 0.6));   // méně bodů (telefon, ubrání kvůli FPS) → trochu jasnější
   const bright = BRIGHTNESS * (1 - keep);
-  // kytice
-  setPart(0, I3, Z3, is.intro, is.open, 1, 0, 0, Z3, bright * comp);
-  drawBuf(pointBuf, Math.max(1, Math.floor(N * drawFrac)));
+  // kytice (při proměně stará pomalu zhasíná a nová z jejích míst přetéká do svého tvaru)
+  setStyle(1.2, 1, 0.35);
+  const cnt = (set) => Math.max(1, Math.floor(set.n * drawFrac));
+  if (morph) {
+    const f = smooth(0, MORPH_FADE, morph.t);
+    if (f < 1 && morph.old.buf) { setPart(0, I3, Z3, 2, 1, 1, 0, 0, Z3, bright * comp * (1 - f)); drawBuf(morph.old.buf, cnt(morph.old)); }
+    setStyle(MORPH_SWIRL * morph.dir, 0, 1);
+    setPart(0, I3, Z3, morphIntro(), 1, 1, 0, 0, Z3, bright * comp * f); drawBuf(cur.buf, cnt(cur));
+    setStyle(1.2, 1, 0.35);
+  } else {
+    setPart(0, I3, Z3, is.intro, is.open, 1, 0, 0, Z3, bright * comp); drawBuf(cur.buf, cnt(cur));
+  }
   // nově vyrostlé květy
   for (const f of flowers) {
     if (!f.stem.buf || !f.head.buf) continue;
@@ -992,6 +1161,7 @@ function renderGL(dt) {
   }
 }
 const I3 = [1, 0, 0, 0, 1, 0, 0, 0, 1], Z3 = [0, 0, 0];
+function setStyle(swirl, drift, startA) { gl.uniform1f(U.uSwirl, swirl); gl.uniform1f(U.uDrift, drift); gl.uniform1f(U.uStartA, startA); }
 function setPart(mode, xf, xt, intro, open, grow, wilt, dust, droop, bright) {
   gl.uniform1f(U.uMode, mode); gl.uniformMatrix3fv(U.uXf, false, xf); gl.uniform3fv(U.uXt, xt);
   gl.uniform1f(U.uIntro, intro); gl.uniform1f(U.uOpen, open);
@@ -1027,12 +1197,20 @@ function render2D() {
     const k = (iy * W + ix) * 3;
     acc2[k] += r * a; acc2[k + 1] += g * a; acc2[k + 2] += b * a;
   };
-  for (let i = 0; i < n; i++) {
-    const o = i * STRIDE, d = DATA;
-    let x = lerp(d[o + 3], d[o], is.open), y = lerp(d[o + 4], d[o + 1], is.open), z = lerp(d[o + 5], d[o + 2], is.open);
-    let p = clamp((is.intro - clamp((d[o + 1] - yMin) / yR, 0, 1) * 0.5 - 0.05) / 0.42, 0, 1); p = 1 - Math.pow(1 - p, 3);
-    plot(lerp(d[o + 6], x, p), lerp(d[o + 7], y, p), lerp(d[o + 8], z, p), d[o + 9], d[o + 10], d[o + 11], d[o + 12] * gain * mix01(p));
-  }
+  const drawSet = (S, intro, open, fade, startA) => {
+    const m = Math.min(Math.floor(S.n * drawFrac), fallbackMax), d = S.data, g = 0.3 * BRIGHTNESS * Math.sqrt(S.n / m) * fade;
+    for (let i = 0; i < m; i++) {
+      const o = i * STRIDE;
+      const x = lerp(d[o + 3], d[o], open), y = lerp(d[o + 4], d[o + 1], open), z = lerp(d[o + 5], d[o + 2], open);
+      let p = clamp((intro - clamp((d[o + 1] - yMin) / yR, 0, 1) * 0.5 - 0.05) / 0.42, 0, 1); p = 1 - Math.pow(1 - p, 3);
+      plot(lerp(d[o + 6], x, p), lerp(d[o + 7], y, p), lerp(d[o + 8], z, p), d[o + 9], d[o + 10], d[o + 11], d[o + 12] * g * lerp(startA, 1, p));
+    }
+  };
+  if (morph) {
+    const f = smooth(0, MORPH_FADE, morph.t);
+    if (f < 1) drawSet(morph.old, 2, 1, 1 - f, 1);
+    drawSet(cur, morphIntro(), 1, f, 1);
+  } else drawSet(cur, is.intro, is.open, 1, 0.35);
   for (let i = 0; i < pol.n; i++) {                       // pyl
     const o = i * STRIDE, g = pol.gpu;
     plot(g[o], g[o + 1], g[o + 2], g[o + 9], g[o + 10], g[o + 11], g[o + 12] * gain * 2);
@@ -1055,7 +1233,6 @@ function render2D() {
   ctx2.globalCompositeOperation = "lighter"; ctx2.imageSmoothingEnabled = true;
   ctx2.drawImage(off2, 0, 0, canvas.width, canvas.height);
 }
-function mix01(p) { return 0.35 + 0.65 * p; }
 // stejná proměna bodu nového květu jako ve shaderu (jen pro nouzové 2D vykreslení)
 function extraPoint(d, o, mode, f, out) {
   let a = d[o + 12] * smooth(d[o + 6], d[o + 6] + 0.06, f.g);
@@ -1138,8 +1315,10 @@ function pollenFrom(an, A, k) {
 // klik: pyl vyletí z prašníků všech květů naráz
 function pollenClick() {
   if (POLLEN_AMOUNT <= 0) return;
-  const k = Math.max(1, Math.round(22 * POLLEN_AMOUNT));
-  for (const F of LILIES) for (const an of F.anthers) pollenFrom(an, F.A, k);
+  const fl = cur ? cur.flowers : [];
+  let na = 0; for (const F of fl) na += F.anthers.length;
+  const k = Math.max(1, Math.round(Math.min(22, 1300 / Math.max(1, na)) * POLLEN_AMOUNT));
+  for (const F of fl) for (const an of F.anthers) pollenFrom(an, F.A, k);
   for (const f of flowers) {
     if (f.g < 0.85 || f.w > 0.4) continue;
     for (const an of f.head.anthers) pollenFrom(xform(f, an), f.A, k);
@@ -1184,13 +1363,13 @@ function uploadExtra(h) {
 function queueHead() {
   queuedHeads++;
   const cloud = new Cloud(Math.round(40000 * QG) + 1000);
-  const F = { C: [0, 0, 0], A: [0, 1, 0], L: rr(0.92, 1.05), th0: rr(0.36, 0.44), spread: rr(1.1, 1.25), recurve: rr(0.8, 1.2),
-              phi0: rr(0, 6.28), id: 300 + HEAD_POOL.length + queuedHeads, col: paletteAt(rnd()), anthers: [], q: 0.85 };
+  const type = cur ? cur.type : 0;
+  const F = { C: [0, 0, 0], A: [0, 1, 0], id: 300 + HEAD_POOL.length + queuedHeads, anthers: [], q: 0.85 };
   genQueue.push((function* () {
-    yield* lilySteps(cloud, F);
+    yield* TYPES[type].head(cloud, F);
     const d = cloud.a.slice(0, cloud.n * STRIDE);
     for (let i = 0; i < cloud.n; i++) { const o = i * STRIDE; d[o + 6] = 0.42 + 0.1 * rnd(); d[o + 7] = 1; d[o + 8] = rnd(); }
-    const h = { data: d, n: cloud.n, anthers: F.anthers, buf: null, busy: false };
+    const h = { data: d, n: cloud.n, anthers: F.anthers, buf: null, busy: false, type };
     uploadExtra(h); HEAD_POOL.push(h); queuedHeads--;
   })());
 }
@@ -1199,14 +1378,25 @@ function pumpGen(budgetMs) {
   const t0 = performance.now();
   while (genQueue.length && performance.now() - t0 < budgetMs) { if (genQueue[0].next().done) genQueue.shift(); }
 }
+const poolSize = () => HEAD_POOL.filter((x) => x.type === cur.type).length + queuedHeads;
 function takeHead() {
-  let h = HEAD_POOL.find((x) => !x.busy);
-  if (!h && HEAD_POOL.length + queuedHeads < MAX_NEW_FLOWERS) queueHead();
-  while (!h && genQueue.length) { const g = genQueue.shift(); while (!g.next().done); h = HEAD_POOL.find((x) => !x.busy); }   // dodělej hned
-  if (!h && flowers.length) { const old = flowers.shift(); releaseFlower(old); h = old.head; }   // plno → nejstarší zmizí
+  const free = () => HEAD_POOL.find((x) => !x.busy && x.type === cur.type);
+  let h = free();
+  if (!h && !genQueue.length && poolSize() < MAX_NEW_FLOWERS) queueHead();
+  while (!h && genQueue.length) { const g = genQueue.shift(); while (!g.next().done); h = free(); }   // dodělej hned
+  if (!h && flowers.length) { releaseFlower(flowers.shift()); h = free(); }   // plno → nejstarší zmizí
   if (h) h.busy = true;
-  if (!HEAD_POOL.some((x) => !x.busy) && HEAD_POOL.length + queuedHeads < MAX_NEW_FLOWERS) queueHead();
+  if (!free() && !genQueue.length && poolSize() < MAX_NEW_FLOWERS) queueHead();
   return h;
+}
+// po proměně: zásobník hlav se přepne na nový druh (hlavy, které právě kvetou, dožijí)
+function resetHeads() {
+  genQueue.length = 0; queuedHeads = 0;
+  for (let i = HEAD_POOL.length - 1; i >= 0; i--) {
+    const h = HEAD_POOL[i];
+    if (!h.busy && h.type !== cur.type) { if (gl && h.buf) gl.deleteBuffer(h.buf); HEAD_POOL.splice(i, 1); }
+  }
+  queueHead(); queueHead();
 }
 function spawnFlower(Cw) {
   const head = takeHead(); if (!head) return;
@@ -1241,6 +1431,11 @@ function spawnFlower(Cw) {
 }
 function releaseFlower(f) {
   f.head.busy = false;
+  if (cur && f.head.type !== cur.type) {     // hlava starého druhu se už nepoužije
+    const i = HEAD_POOL.indexOf(f.head); if (i >= 0) HEAD_POOL.splice(i, 1);
+    if (gl && f.head.buf) gl.deleteBuffer(f.head.buf);
+    f.head.buf = null;
+  }
   if (gl && f.stem.buf) gl.deleteBuffer(f.stem.buf);
   f.stem.buf = null;
 }
@@ -1257,7 +1452,7 @@ function updateFlowers(dt) {
     if (f.d >= 1) { releaseFlower(f); flowers.splice(i, 1); }
   }
 }
-function stepSim(dt) { updatePollen(dt); updateFlowers(dt); }
+function stepSim(dt) { updatePollen(dt); updateFlowers(dt); updateMorph(dt); }
 
 /* =====================================================================
    SMYČKA, MĚŘENÍ FPS, AUTOMATICKÉ SNÍŽENÍ KVALITY
@@ -1271,8 +1466,15 @@ function frame(now) {
   let dt = (now - last) / 1000; last = now;
   if (!(dt > 0)) dt = 0; if (dt > 0.1) dt = 0.1;
   if (!frozen) { time += dt; introT += dt; stepSim(dt); updateHold(dt); }
-  const generating = genQueue.length > 0 && introT >= INTRO + OPEN;
+  const generating = genQueue.length > 0 && introT >= INTRO + OPEN && !morph;
   if (generating) pumpGen(frozen ? 1000 : 3);   // zásobní květy se dopočítávají po kouscích (~3 ms za snímek)
+  // další druh se počítá na pozadí (3 ms za snímek; po švihnutí rychleji), pak se po kouscích nahraje na GPU
+  const bgOK = cur && !morph && introT >= INTRO + OPEN;
+  if (bgOK && !job && !nextSet && !genQueue.length) startJob((cur.type + 1) % TYPES.length);
+  if (job && (bgOK || wantMorph)) runJob(frozen ? 1e9 : wantMorph ? 14 : 3);
+  if (nextSet && !job) uploadStep(nextSet, frozen || !!wantMorph);
+  if (wantMorph && nextSet && setReady(nextSet)) startMorph();
+  const busy = generating || !!job || !!morph || (nextSet && !setReady(nextSet));
   updateCamera(dt);
   retention = frozen || !USE_TRAILS ? 0 : TRAILS * 0.88 * motion;
   resize();
@@ -1283,7 +1485,7 @@ function frame(now) {
   runT += dt; fpsT += dt; fpsN++;
   if (fpsT >= 0.5) {
     fps = fpsN / fpsT; fpsT = 0; fpsN = 0;
-    if (ADAPT && !frozen && !document.hidden && !generating && runT > 1.2) {
+    if (ADAPT && !frozen && !document.hidden && !busy && runT > 1.2) {
       if (trial) {
         // pomohlo snížení? když ne, FPS drží zámek obrazovky (úsporný režim) → vrátit kvalitu a dál neubírat
         if (fps >= trial.fps * 1.05) trial = null;
@@ -1310,7 +1512,7 @@ document.addEventListener("visibilitychange", () => { last = performance.now(); 
 // rozhraní pro automatické testy (headless screenshoty)
 window.__bouquet = {
   ready: false,
-  info: () => ({ points: N, drawn: Math.floor(N * drawFrac), genMs: GEN_MS, renderer: gl ? rendererName : "canvas2d", fps: Math.round(fps),
+  info: () => ({ type: cur ? TYPES[cur.type].key : null, points: N, drawn: Math.floor(N * drawFrac), genMs: GEN_MS, renderer: gl ? rendererName : "canvas2d", fps: Math.round(fps),
                  size: [canvas.width, canvas.height], mobile: IS_MOBILE, resScale: +resScale.toFixed(2) }),
   introProgress: () => clamp(introT / (INTRO + OPEN), 0, 1),
   freeze: (b) => { frozen = !!b; },
@@ -1320,7 +1522,9 @@ window.__bouquet = {
   click: () => pollenClick(),
   holdAt: (x, y) => spawnFlower(screenToWorld(x, y)),
   step: (sec) => { for (let t = 0; t < sec - 1e-6; t += 0.05) stepSim(0.05); time += sec; },
-  state: () => ({ pollen: pol.n, pool: HEAD_POOL.length, queue: genQueue.length,
+  morph: (dir) => requestMorph(dir || 1),
+  state: () => ({ type: cur ? TYPES[cur.type].key : null, next: nextSet ? (setReady(nextSet) ? "ready" : "upload") : job ? "building" : "-",
+                  nextMs: nextSet ? nextSet.genMs : 0, morph: morph ? +morph.t.toFixed(2) : null, pollen: pol.n, pool: HEAD_POOL.length, queue: genQueue.length,
                   flowers: flowers.map((f) => ({ g: +f.g.toFixed(2), w: +f.w.toFixed(2), d: +f.d.toFixed(2) })) }),
 };
 
