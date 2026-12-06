@@ -2111,7 +2111,8 @@ const HOLD_BRAKE = 0.22;     // po kolika sekundách podržení se kytice začne
 let time = 0, introT = 0, resScale = 1, drawFrac = 1;
 let lastMoveT = 0;
 
-function skipIntro() { if (introT < INTRO + OPEN) introT = INTRO + OPEN; }
+function skipIntro() { if (introT < INTRO + OPEN) introT = INTRO + OPEN; }   // jen pro testy (__bouquet), klepnutí úvod nepřeskočí
+const introDone = () => introT >= INTRO + OPEN;   // během úvodu jde kytici jen otáčet a přibližovat
 function resetView() { resetting = true; }
 
 const pointers = new Map();
@@ -2124,11 +2125,10 @@ canvas.addEventListener("pointerdown", (e) => {
   try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
   const now = evT(e);
   pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY, t0: now, moved: false });
-  if (introT < INTRO + OPEN) skipIntro();          // klepnutí přeskočí úvodní animaci
   resetting = false;
   if (pointers.size === 1) {
     lastMoveT = now; press = { t0: performance.now() };
-    hold = { id: e.pointerId, x: e.clientX, y: e.clientY, t0: now, world: null, fired: false, acc: 0 };
+    hold = introDone() ? { id: e.pointerId, x: e.clientX, y: e.clientY, t0: now, world: null, fired: false, acc: 0 } : null;
   } else hold = null;                               // druhý prst = zoom, žádný nový květ
   if (pointers.size === 2) {
     const [a, b] = [...pointers.values()];
@@ -2179,7 +2179,7 @@ function endPointer(e) {
   const holdFired = !!(hold && hold.id === e.pointerId && hold.fired);
   if (hold && hold.id === e.pointerId) hold = null;
   if (!pt.moved && !holdFired && now - pt.t0 < 350 && e.type === "pointerup") {   // klepnutí → pyl, dvojklik → výchozí pohled
-    pollenClick();
+    if (introDone()) pollenClick();
     if (now - lastTap < 350 && Math.hypot(e.clientX - lastTapX, e.clientY - lastTapY) < 40) { resetView(); lastTap = 0; }
     else { lastTap = now; lastTapX = e.clientX; lastTapY = e.clientY; }
   }
@@ -2188,7 +2188,7 @@ function endPointer(e) {
     if (dragging) {                          // ťuknutí a podržení rychlost nemění
       yawVel = releaseVel(now);
       if (Math.abs(yawVel) > 0.3) autoDir = Math.sign(yawVel);
-      if (pt.moved && Math.abs(yawVel) >= SPIN_TO_MORPH) requestMorph(Math.sign(yawVel));   // silné švihnutí → další druh
+      if (pt.moved && Math.abs(yawVel) >= SPIN_TO_MORPH && introDone()) requestMorph(Math.sign(yawVel));   // silné švihnutí → další druh
     }
     dragging = false; press = null;
   }
